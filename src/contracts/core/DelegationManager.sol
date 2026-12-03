@@ -246,7 +246,12 @@ contract DelegationManager is
             if (!containsBeaconChainETH) {
                 continue;
             }
+            // Mixed withdrawals must be completed first so non-beacon value is never stranded.
             require(!containsOtherStrategy, MixedWithdrawalNotClearable());
+            // Withdrawals must no longer be slashable.
+            require(
+                uint32(block.number) > withdrawal.startBlock + MIN_WITHDRAWAL_DELAY_BLOCKS, WithdrawalDelayNotElapsed()
+            );
 
             _stakerQueuedWithdrawalRoots[staker].remove(withdrawalRoot);
             delete _queuedWithdrawals[withdrawalRoot];

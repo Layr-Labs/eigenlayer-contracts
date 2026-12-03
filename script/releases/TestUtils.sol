@@ -840,12 +840,6 @@ library TestUtils {
         assertTrue(
             eigenPodManager.pauserRegistry() == Env.impl.pauserRegistry(), "eigenPodManager pauserRegistry incorrect"
         );
-        assertTrue(
-            Env._isMainnetEnvironment()
-                ? eigenPodManager.TRUSTED_CHECKPOINT_TIMESTAMP() == 1_753_132_583
-                : eigenPodManager.TRUSTED_CHECKPOINT_TIMESTAMP() == 1,
-            "eigenPodManager TRUSTED_CHECKPOINT_TIMESTAMP incorrect"
-        );
     }
 
     /// strategies/

@@ -31,14 +31,6 @@ interface IEigenPodManagerErrors {
     error EigenPodDoesNotExist();
     /// @dev Thrown when attempting to disable with non-zero (or negative) deposit shares.
     error DepositSharesNotZero();
-    /// @dev Thrown when a queued withdrawal containing beaconChainETH also contains other strategies.
-    error MixedWithdrawalPending();
-    /// @dev Thrown when a queued withdrawal has not remained slashable for the full delay.
-    error WithdrawalStillSlashable();
-    /// @dev Thrown when the pod controls more value than queued beacon chain withdrawals.
-    error PodValueExceedsQueuedWithdrawals();
-    /// @dev Thrown when the pod's retained checkpoint predates trustworthy checkpoint semantics.
-    error StaleCheckpointSnapshot();
     /// @dev Thrown when attempting to credit shares after pod restaking was disabled.
     error RestakingDisabled();
 }
@@ -126,8 +118,13 @@ interface IEigenPodManager is
         bytes32 depositDataRoot
     ) external payable;
 
-    /// @notice Permanently disables restaking for the caller's pod once all native-ETH shares have
-    /// been queued and remained slashable for the full withdrawal delay.
+    /// @notice Permanently disables restaking for the caller's pod. The caller MUST have no deposit shares.
+    /// @dev The DelegationManager clears the caller's queued beacon chain ETH withdrawals and reverts with
+    /// `MixedWithdrawalNotClearable` or `WithdrawalDelayNotElapsed` if one also holds another strategy or is
+    /// still slashable. Pre-slashing-upgrade (legacy) withdrawals are not checked or cleared, and can no
+    /// longer be completed afterwards; their ETH is recovered via `EigenPod.withdrawDisabledPodETH`.
+    /// @dev The pod's balance and any open checkpoint are not checked. Safety relies on slashing being
+    /// paused for the beacon chain ETH strategy in the AllocationManager.
     function disablePod() external;
 
     /// @notice Adds any positive share delta to the pod owner's deposit shares, and delegates them to the pod

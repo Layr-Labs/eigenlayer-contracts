@@ -208,6 +208,9 @@ interface IEigenPod is IEigenPodErrors, IEigenPodEvents {
 
     /// @notice Permanently disables restaking for this pod.
     /// @dev Callable only by the EigenPodManager after staker-level checks pass.
+    /// @dev Afterwards `stake`, `verifyWithdrawalCredentials`, `startCheckpoint`, `verifyStaleBalance`,
+    /// `verifyCheckpointProofs` and `withdrawRestakedBeaconChainETH` revert with `RestakingDisabled`.
+    /// A checkpoint open at that point can never be completed.
     function disableRestaking() external;
 
     /// @notice Transfers `amountWei` from this contract to the `recipient`. Only callable by the EigenPodManager as part
@@ -232,6 +235,7 @@ interface IEigenPod is IEigenPodErrors, IEigenPodEvents {
     /// - any ETH in the pod not already awarded shares
     /// @dev A checkpoint cannot be created if the pod already has an outstanding checkpoint. If
     /// this is the case, the pod owner MUST complete the existing checkpoint before starting a new one.
+    /// @dev Reverts if restaking is disabled; a checkpoint left open when the pod was disabled can never be completed.
     /// @param revertIfNoBalance Forces a revert if the pod ETH balance is 0. This allows the pod owner
     /// to prevent accidentally starting a checkpoint that will not increase their shares
     function startCheckpoint(
@@ -243,7 +247,8 @@ interface IEigenPod is IEigenPodErrors, IEigenPodEvents {
     /// For each validator proven, the current checkpoint's `proofsRemaining` decreases.
     /// @dev If the checkpoint's `proofsRemaining` reaches 0, the checkpoint is finalized.
     /// (see `_updateCheckpoint` for more details)
-    /// @dev This method can only be called when there is a currently-active checkpoint.
+    /// @dev This method can only be called when there is a currently-active checkpoint, and reverts
+    /// if restaking is disabled.
     /// @param balanceContainerProof proves the beacon's current balance container root against a checkpoint's `beaconBlockRoot`
     /// @param proofs Proofs for one or more validator current balances against the `balanceContainerRoot`
     function verifyCheckpointProofs(
@@ -299,18 +304,22 @@ interface IEigenPod is IEigenPodErrors, IEigenPodEvents {
     /// - Validator's last checkpoint is older than `beaconTimestamp`
     /// - Validator MUST be in `ACTIVE` status in the pod
     /// - Validator MUST be slashed on the beacon chain
+    /// @dev Reverts if restaking is disabled, since it starts a checkpoint.
     function verifyStaleBalance(
         uint64 beaconTimestamp,
         BeaconChainProofs.StateRootProof calldata stateRootProof,
         BeaconChainProofs.ValidatorProof calldata proof
     ) external;
 
-    /// @notice Allows the owner to initiate one or more requests to
-    /// consolidate their validators on the beacon chain after the pod is disabled.
+    /// @notice Allows the owner or proof submitter to initiate one or more requests to
+    /// consolidate their validators on the beacon chain.
     /// @param requests An array of requests consisting of the source and target pubkeys
     /// of the validators to be consolidated
-    /// @dev Only disabled pods can consolidate, and only the owner may call, as a consolidation
-    /// can move value out of the pod to any external validator.
+    /// @dev If the pod is not disabled, the target validator MUST have ACTIVE (proven) withdrawal
+    /// credentials pointed at the pod. This prevents cross-pod consolidations.
+    /// @dev If the pod is disabled, the target is not checked, so the owner can consolidate out to any
+    /// validator. Only the pod owner may call in this case, since a consolidation can then move value
+    /// out of the pod to any external validator; a proof submitter reverts with `OnlyEigenPodOwner`.
     /// @dev The consolidation request predeploy requires a fee is sent with each request;
     /// this is pulled from msg.value. After submitting all requests, any remaining fee is
     /// refunded to the caller by calling its fallback function.

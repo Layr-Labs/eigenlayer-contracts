@@ -50,11 +50,13 @@ interface IDelegationManagerErrors {
 
     /// Withdrawal Processing
 
-    /// @dev Thrown when attempting to withdraw before delay has elapsed.
+    /// @dev Thrown when attempting to withdraw, or to clear a beacon chain ETH withdrawal for a disabled pod,
+    /// before the delay has elapsed.
     error WithdrawalDelayNotElapsed();
     /// @dev Thrown when withdrawer is not the current caller.
     error WithdrawerNotCaller();
-    /// @dev Thrown when attempting to clear a mixed queued withdrawal for a disabled pod.
+    /// @dev Thrown when clearing withdrawals for a disabled pod and a queued withdrawal holds beacon chain ETH
+    /// together with another strategy.
     error MixedWithdrawalNotClearable();
 }
 
@@ -297,6 +299,10 @@ interface IDelegationManager is ISignatureUtilsMixin, IDelegationManagerErrors, 
 
     /// @notice Clears queued beacon-chain withdrawals for a staker whose pod has been disabled.
     /// @dev Callable only by the EigenPodManager.
+    /// @dev Reverts with `MixedWithdrawalNotClearable` if a queued withdrawal holds beacon chain ETH and another
+    /// strategy, and with `WithdrawalDelayNotElapsed` if a queued beacon chain ETH withdrawal is still slashable
+    /// (`block.number <= startBlock + MIN_WITHDRAWAL_DELAY_BLOCKS`). Withdrawals without beacon chain ETH are
+    /// left untouched. Pre-slashing-upgrade (legacy) withdrawals are not tracked per staker and are not cleared.
     function clearQueuedWithdrawalsForDisabledPod(
         address staker
     ) external;
