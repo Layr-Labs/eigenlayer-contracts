@@ -5347,7 +5347,7 @@ contract AllocationManagerUnitTests_pauseStrategy is AllocationManagerUnitTests 
     /// pause(IStrategy, uint8)
     /// -----------------------------------------------------------------------
 
-    function testFuzz_Revert_pause_NotPauser(address caller, uint8 flag) public {
+    function testFuzz_Revert_pause_NotPauser(address caller, uint8 flag) public filterFuzzedAddressInputs(caller) {
         cheats.assume(caller != pauser && caller != address(this));
         cheats.prank(caller);
         cheats.expectRevert(IPausable.OnlyPauser.selector);
@@ -5483,7 +5483,7 @@ contract AllocationManagerUnitTests_pauseStrategy is AllocationManagerUnitTests 
     /// unpause(IStrategy, uint8)
     /// -----------------------------------------------------------------------
 
-    function testFuzz_Revert_unpause_NotUnpauser(address caller, uint8 flag) public {
+    function testFuzz_Revert_unpause_NotUnpauser(address caller, uint8 flag) public filterFuzzedAddressInputs(caller) {
         cheats.assume(caller != unpauser);
         _pauseStrategy(strategyMock, FLAG_ALL);
         cheats.prank(caller);
