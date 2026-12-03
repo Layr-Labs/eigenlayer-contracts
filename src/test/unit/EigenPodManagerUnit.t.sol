@@ -91,7 +91,6 @@ contract EigenPodManagerUnitTests is EigenLayerUnitTestSetup, IEigenPodManagerEv
         deployedPod = eigenPodManager.getPod(staker);
         cheats.prank(staker);
         eigenPodManager.createPod();
-        EigenPodMock(payable(address(deployedPod))).setLastCheckpointTimestamp(eigenPodManager.TRUSTED_CHECKPOINT_TIMESTAMP() + 1);
         return deployedPod;
     }
 
@@ -238,53 +237,9 @@ contract EigenPodManagerUnitTests_DisablePodTests is EigenPodManagerUnitTests {
     function setUp() public virtual override {
         super.setUp();
 
-        cheats.chainId(1);
         eigenPodManagerWrapper =
             new EigenPodManagerWrapper(ethPOSMock, eigenPodBeacon, IDelegationManager(address(delegationManagerMock)), pauserRegistry);
         eigenLayerProxyAdmin.upgrade(ITransparentUpgradeableProxy(payable(address(eigenPodManager))), address(eigenPodManagerWrapper));
-    }
-
-    function _beaconWithdrawal(address staker, uint32 startBlock, uint shares)
-        internal
-        pure
-        returns (IDelegationManagerTypes.Withdrawal memory withdrawal, uint[] memory withdrawalShares)
-    {
-        IStrategy[] memory strategies = new IStrategy[](1);
-        strategies[0] = beaconChainETHStrategy;
-
-        uint[] memory scaledShares = new uint[](1);
-        scaledShares[0] = shares;
-
-        withdrawalShares = new uint[](1);
-        withdrawalShares[0] = shares;
-
-        withdrawal = IDelegationManagerTypes.Withdrawal({
-            staker: staker,
-            delegatedTo: address(0),
-            withdrawer: staker,
-            nonce: 0,
-            startBlock: startBlock,
-            strategies: strategies,
-            scaledShares: scaledShares
-        });
-    }
-
-    function _setQueuedWithdrawals(address staker, IDelegationManagerTypes.Withdrawal[] memory withdrawals, uint[][] memory shares)
-        internal
-    {
-        DelegationManagerMock(payable(address(delegationManagerMock))).setQueuedWithdrawals(staker, withdrawals, shares);
-    }
-
-    function _setSingleBeaconWithdrawal(address staker, uint32 startBlock, uint shares) internal {
-        IDelegationManagerTypes.Withdrawal[] memory withdrawals = new IDelegationManagerTypes.Withdrawal[](1);
-        uint[][] memory withdrawalShares = new uint[][](1);
-        (withdrawals[0], withdrawalShares[0]) = _beaconWithdrawal(staker, startBlock, shares);
-        _setQueuedWithdrawals(staker, withdrawals, withdrawalShares);
-    }
-
-    function _setPodBalanceGwei(uint64 withdrawableRestakedExecutionLayerGwei, uint64 prevBeaconBalanceGwei) internal {
-        EigenPodMock(payable(address(defaultPod))).setWithdrawableRestakedExecutionLayerGwei(withdrawableRestakedExecutionLayerGwei);
-        EigenPodMock(payable(address(defaultPod))).setCurrentCheckpoint(prevBeaconBalanceGwei, 0);
     }
 
     function test_disablePod_revert_paused() public deployPodForStaker(defaultStaker) {
@@ -307,80 +262,21 @@ contract EigenPodManagerUnitTests_DisablePodTests is EigenPodManagerUnitTests {
         eigenPodManager.disablePod();
     }
 
-    function testFuzz_disablePod_revert_staleCheckpointSnapshot(uint64 checkpointTimestamp) public deployPodForStaker(defaultStaker) {
-        checkpointTimestamp = uint64(bound(checkpointTimestamp, 0, eigenPodManager.TRUSTED_CHECKPOINT_TIMESTAMP()));
-        EigenPodMock(payable(address(defaultPod))).setLastCheckpointTimestamp(checkpointTimestamp);
+    function test_disablePod_revert_negativeDepositShares() public {
+        _initializePodWithShares(defaultStaker, -1);
 
-        cheats.expectRevert(IEigenPodManagerErrors.StaleCheckpointSnapshot.selector);
+        cheats.expectRevert(IEigenPodManagerErrors.DepositSharesNotZero.selector);
         eigenPodManager.disablePod();
     }
 
-    function test_disablePod_checkpointAtTrustedTimestamp() public deployPodForStaker(defaultStaker) {
-        EigenPodMock(payable(address(defaultPod))).setLastCheckpointTimestamp(eigenPodManager.TRUSTED_CHECKPOINT_TIMESTAMP() + 1);
-
+    function test_disablePod_revert_alreadyDisabled() public deployPodForStaker(defaultStaker) {
         eigenPodManager.disablePod();
 
-        assertTrue(defaultPod.restakingDisabled(), "pod should be disabled");
-    }
-
-    function test_disablePod_revert_mixedBeaconWithdrawal() public deployPodForStaker(defaultStaker) {
-        IDelegationManagerTypes.Withdrawal[] memory withdrawals = new IDelegationManagerTypes.Withdrawal[](1);
-        uint[][] memory withdrawalShares = new uint[][](1);
-
-        IStrategy[] memory strategies = new IStrategy[](2);
-        strategies[0] = beaconChainETHStrategy;
-        strategies[1] = IStrategy(address(0x1234));
-
-        uint[] memory scaledShares = new uint[](2);
-        scaledShares[0] = 1 ether;
-        scaledShares[1] = 1 ether;
-
-        withdrawalShares[0] = scaledShares;
-        withdrawals[0] = IDelegationManagerTypes.Withdrawal({
-            staker: defaultStaker,
-            delegatedTo: address(0),
-            withdrawer: defaultStaker,
-            nonce: 0,
-            startBlock: 0,
-            strategies: strategies,
-            scaledShares: scaledShares
-        });
-        _setQueuedWithdrawals(defaultStaker, withdrawals, withdrawalShares);
-
-        cheats.expectRevert(IEigenPodManagerErrors.MixedWithdrawalPending.selector);
+        cheats.expectRevert(IEigenPodErrors.RestakingDisabled.selector);
         eigenPodManager.disablePod();
     }
 
-    function test_disablePod_revert_withdrawalStillSlashable() public deployPodForStaker(defaultStaker) {
-        uint32 delay = 10;
-        DelegationManagerMock(payable(address(delegationManagerMock))).setMinWithdrawalDelayBlocks(delay);
-        cheats.roll(100);
-        _setSingleBeaconWithdrawal(defaultStaker, uint32(block.number - delay), 1 ether);
-
-        cheats.expectRevert(IEigenPodManagerErrors.WithdrawalStillSlashable.selector);
-        eigenPodManager.disablePod();
-    }
-
-    function test_disablePod_revert_podValueExceedsQueuedWithdrawalsBeyondTolerance() public deployPodForStaker(defaultStaker) {
-        cheats.roll(100);
-        DelegationManagerMock(payable(address(delegationManagerMock))).setMinWithdrawalDelayBlocks(10);
-
-        uint64 podBalanceGwei = 64e9;
-        _setPodBalanceGwei(0, podBalanceGwei);
-        _setSingleBeaconWithdrawal(defaultStaker, 1, uint(podBalanceGwei) * GWEI_TO_WEI - GWEI_TO_WEI - 1);
-
-        cheats.expectRevert(IEigenPodManagerErrors.PodValueExceedsQueuedWithdrawals.selector);
-        eigenPodManager.disablePod();
-    }
-
-    function test_disablePod_allowsOneGweiRoundingTolerance() public deployPodForStaker(defaultStaker) {
-        cheats.roll(100);
-        DelegationManagerMock(payable(address(delegationManagerMock))).setMinWithdrawalDelayBlocks(10);
-
-        uint64 podBalanceGwei = 64e9;
-        _setPodBalanceGwei(0, podBalanceGwei);
-        _setSingleBeaconWithdrawal(defaultStaker, 1, uint(podBalanceGwei) * GWEI_TO_WEI - GWEI_TO_WEI);
-
+    function test_disablePod_disablesPodAndClearsQueuedWithdrawals() public deployPodForStaker(defaultStaker) {
         eigenPodManager.disablePod();
 
         assertTrue(defaultPod.restakingDisabled(), "pod should be disabled");
@@ -391,43 +287,60 @@ contract EigenPodManagerUnitTests_DisablePodTests is EigenPodManagerUnitTests {
         );
     }
 
-    function test_disablePod_sumsMultipleBeaconOnlyWithdrawals() public deployPodForStaker(defaultStaker) {
-        cheats.roll(100);
-        DelegationManagerMock(payable(address(delegationManagerMock))).setMinWithdrawalDelayBlocks(10);
-
-        uint64 podBalanceGwei = 64e9;
-        _setPodBalanceGwei(0, podBalanceGwei);
-
-        IDelegationManagerTypes.Withdrawal[] memory withdrawals = new IDelegationManagerTypes.Withdrawal[](2);
-        uint[][] memory withdrawalShares = new uint[][](2);
-        (withdrawals[0], withdrawalShares[0]) = _beaconWithdrawal(defaultStaker, 1, 32 ether);
-        (withdrawals[1], withdrawalShares[1]) = _beaconWithdrawal(defaultStaker, 2, 32 ether);
-        _setQueuedWithdrawals(defaultStaker, withdrawals, withdrawalShares);
+    function test_disablePod_neverCheckpointed() public deployPodForStaker(defaultStaker) {
+        assertEq(defaultPod.lastCheckpointTimestamp(), 0, "pod should never have completed a checkpoint");
 
         eigenPodManager.disablePod();
 
         assertTrue(defaultPod.restakingDisabled(), "pod should be disabled");
     }
 
-    function test_disablePod_allowsBeaconChainSlashedPodWhenConservationCheckPasses() public deployPodForStaker(defaultStaker) {
-        cheats.roll(100);
-        DelegationManagerMock(payable(address(delegationManagerMock))).setMinWithdrawalDelayBlocks(10);
-
-        EigenPodManagerWrapper(address(eigenPodManager)).setBeaconChainSlashingFactor(defaultStaker, uint64(WAD / 2));
-        _setPodBalanceGwei(0, 32e9);
-        _setSingleBeaconWithdrawal(defaultStaker, 1, 32 ether);
+    /// @notice The EigenPodManager does not compare the pod's balance against queued withdrawals.
+    function test_disablePod_ignoresPodBalance() public deployPodForStaker(defaultStaker) {
+        EigenPodMock(payable(address(defaultPod))).setWithdrawableRestakedExecutionLayerGwei(1e9);
+        EigenPodMock(payable(address(defaultPod))).setCurrentCheckpoint(64e9, 0);
 
         eigenPodManager.disablePod();
 
         assertTrue(defaultPod.restakingDisabled(), "pod should be disabled");
+    }
+
+    /// @notice Per-withdrawal checks (mixed, delay) live in `DelegationManager.clearQueuedWithdrawalsForDisabledPod`
+    /// (see `DelegationManagerUnitTests_clearQueuedWithdrawalsForDisabledPod`). The EigenPodManager does not
+    /// read queued withdrawals, so a mixed, still-slashable withdrawal in the mock does not block it.
+    function test_disablePod_doesNotCheckQueuedWithdrawals() public deployPodForStaker(defaultStaker) {
+        IStrategy[] memory strategies = new IStrategy[](2);
+        strategies[0] = beaconChainETHStrategy;
+        strategies[1] = IStrategy(address(0x1234));
+        uint[] memory scaledShares = new uint[](2);
+        scaledShares[0] = 1 ether;
+        scaledShares[1] = 1 ether;
+
+        IDelegationManagerTypes.Withdrawal[] memory withdrawals = new IDelegationManagerTypes.Withdrawal[](1);
+        uint[][] memory withdrawalShares = new uint[][](1);
+        withdrawalShares[0] = scaledShares;
+        withdrawals[0] = IDelegationManagerTypes.Withdrawal({
+            staker: defaultStaker,
+            delegatedTo: address(0),
+            withdrawer: defaultStaker,
+            nonce: 0,
+            startBlock: uint32(block.number),
+            strategies: strategies,
+            scaledShares: scaledShares
+        });
+        DelegationManagerMock(payable(address(delegationManagerMock))).setQueuedWithdrawals(defaultStaker, withdrawals, withdrawalShares);
+
+        eigenPodManager.disablePod();
+
+        assertTrue(defaultPod.restakingDisabled(), "pod should be disabled");
+        assertEq(
+            DelegationManagerMock(payable(address(delegationManagerMock))).lastClearedDisabledPodStaker(),
+            defaultStaker,
+            "clearing should be delegated to the DelegationManager"
+        );
     }
 
     function test_disablePod_emitsManagerEvent() public deployPodForStaker(defaultStaker) {
-        cheats.roll(100);
-        DelegationManagerMock(payable(address(delegationManagerMock))).setMinWithdrawalDelayBlocks(10);
-        _setPodBalanceGwei(0, 32e9);
-        _setSingleBeaconWithdrawal(defaultStaker, 1, 32 ether);
-
         cheats.expectEmit(true, true, true, true, address(eigenPodManager));
         emit PodRestakingDisabled(defaultStaker, defaultPod);
 

@@ -571,3 +571,60 @@ contract Integration_EmissionsController_E2E is Integration_EmissionsController_
         assertFalse(swept, "Should not sweep when no emissions were minted");
     }
 }
+
+/// @notice Burn distributions against the real `Eigen` and `BackingEigen` contracts, with bEIGEN transfer
+/// restrictions still enabled. Burning requires `allowedFrom[emissionsController]` on bEIGEN.
+contract Integration_EmissionsController_Burn is Integration_EmissionsController_Base {
+    /// @dev Adds a single Burn distribution with full weight and warps to its start epoch.
+    /// @return restrictionsEnabled Whether bEIGEN transfer restrictions are enabled. They are enabled locally
+    /// and already disabled on mainnet, where the `allowedFrom` permission is not needed to burn.
+    function _addBurnDistribution_warp() internal returns (bool restrictionsEnabled) {
+        uint64 startEpoch = uint64(_randUint({min: 0, max: 100}));
+        DistributionType[] memory types = new DistributionType[](1);
+        types[0] = DistributionType.Burn;
+        (uint[] memory distributionIds, Distribution[] memory distributions) =
+            ic.addDistributionsWithTypes(operatorSets, strategies, types, startEpoch, 10_000);
+        check_addDists_State(distributionIds, distributions, 10_000);
+
+        ic.warpToEpoch(startEpoch);
+        check_warpToEpoch_State(startEpoch);
+
+        return block.timestamp <= BackingEigen(address(bEIGEN)).transferRestrictionsDisabledAfter();
+    }
+
+    function testFuzz_addBurnDist_pressButton_burnsEmissions(uint24 r) public rand(r) {
+        // 1. Add a Burn distribution and warp to its start epoch.
+        bool restrictionsEnabled = _addBurnDistribution_warp();
+        BackingEigen backingEigen = BackingEigen(address(bEIGEN));
+        if (restrictionsEnabled) {
+            assertTrue(backingEigen.allowedFrom(address(emissionsController)), "emissions controller should be allowed to burn bEIGEN");
+        }
+
+        uint bEigenSupplyBefore = backingEigen.totalSupply();
+        uint eigenBackingBefore = backingEigen.balanceOf(address(EIGEN));
+
+        // 2. Press button: the epoch's emissions are minted, wrapped, unwrapped, and burned.
+        uint processed = ic.pressButton(1);
+        assertEq(processed, 1, "burn distribution should be processed");
+
+        assertEq(backingEigen.totalSupply(), bEigenSupplyBefore, "minted bEIGEN should be burned");
+        assertEq(backingEigen.balanceOf(address(EIGEN)), eigenBackingBefore, "EIGEN backing should be unchanged");
+        assertEq(EIGEN.balanceOf(address(emissionsController)), 0, "controller should not retain EIGEN");
+        assertEq(backingEigen.balanceOf(address(emissionsController)), 0, "controller should not retain bEIGEN");
+    }
+
+    function testFuzz_addBurnDist_revokeAllowedFrom_pressButton_reverts(uint24 r) public rand(r) {
+        // 1. Add a Burn distribution and warp to its start epoch.
+        // The permission only matters while bEIGEN transfer restrictions are enabled.
+        if (!_addBurnDistribution_warp()) return;
+
+        // 2. Revoke the emissions controller's bEIGEN `allowedFrom` permission.
+        BackingEigen backingEigen = BackingEigen(address(bEIGEN));
+        cheats.prank(backingEigen.owner());
+        backingEigen.setAllowedFrom(address(emissionsController), false);
+
+        // 3. Press button reverts: with restrictions enabled, the controller cannot burn its bEIGEN.
+        vm.expectRevert("BackingEigen._beforeTokenTransfer: from or to must be whitelisted");
+        emissionsController.pressButton(1);
+    }
+}

@@ -633,12 +633,13 @@ This method is the plural version of [`completeQueuedWithdrawal`](#completequeue
 
 ## Slashing and Accounting
 
-These methods are all called by other system contracts: the `AllocationManager` calls `slashOperatorShares` during slashing, and the `EigenPodManager/StrategyManager` call `increaseDelegatedShares/decreaseDelegatedShares` when stakers' deposit shares (or when beacon chain balance decreases occur).
+These methods are all called by other system contracts: the `AllocationManager` calls `slashOperatorShares` during slashing, and the `EigenPodManager/StrategyManager` call `increaseDelegatedShares/decreaseDelegatedShares` when stakers' deposit shares (or when beacon chain balance decreases occur). The `EigenPodManager` calls `clearQueuedWithdrawalsForDisabledPod` when a staker retires their pod.
 
 **Methods**:
 * [`DelegationManager.slashOperatorShares`](#slashoperatorshares)
 * [`DelegationManager.increaseDelegatedShares`](#increasedelegatedshares)
 * [`DelegationManager.decreaseDelegatedShares`](#decreasedelegatedshares)
+* [`DelegationManager.clearQueuedWithdrawalsForDisabledPod`](#clearqueuedwithdrawalsfordisabledpod)
 
 #### `slashOperatorShares`
 
@@ -758,3 +759,30 @@ Called by the `EigenPodManager` when a staker's shares decrease due to a checkpo
 
 *Requirements*:
 * Caller MUST be the `EigenPodManager`
+
+#### `clearQueuedWithdrawalsForDisabledPod`
+
+```solidity
+function clearQueuedWithdrawalsForDisabledPod(
+    address staker
+)
+    external
+    onlyEigenPodManager
+    nonReentrant
+```
+
+Called by the `EigenPodManager` during [`disablePod`](./EigenPodManager.md#disablepod). Once a pod is disabled, its queued beacon chain ETH withdrawals can no longer be completed, so they are deleted; the ETH they represent is swept from the pod via [`EigenPod.withdrawDisabledPodETH`](./EigenPod.md#withdrawdisabledpodeth). Operator shares are not touched, since they were already removed when the withdrawals were queued.
+
+Only withdrawals tracked in the staker's queued withdrawal roots are considered. Pre-slashing-upgrade (legacy) withdrawals are not tracked there, so they are neither checked nor cleared; after the pod is disabled they can no longer be completed, and their ETH is also recovered via `withdrawDisabledPodETH`.
+
+*Effects*: For each of the staker's queued withdrawals that contains the `beaconChainETHStrategy`:
+* Removes the withdrawal root from `_stakerQueuedWithdrawalRoots[staker]`
+* Deletes `_queuedWithdrawals[withdrawalRoot]` and `pendingWithdrawals[withdrawalRoot]`
+* Emits `QueuedWithdrawalClearedForDisabledPod`
+* Withdrawals that do not contain the `beaconChainETHStrategy` are left untouched and remain completable
+
+*Requirements*:
+* Caller MUST be the `EigenPodManager`
+* For each queued withdrawal containing the `beaconChainETHStrategy`:
+    * It MUST NOT also contain another strategy (`MixedWithdrawalNotClearable`)
+    * It MUST no longer be slashable: `block.number > startBlock + MIN_WITHDRAWAL_DELAY_BLOCKS` (`WithdrawalDelayNotElapsed`)

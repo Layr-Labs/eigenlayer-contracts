@@ -23,14 +23,6 @@ contract EigenPodMock is IEigenPod, SemVerMixin, Test {
         _withdrawableRestakedExecutionLayerGwei = amountGwei;
     }
 
-    function setCurrentCheckpointTimestamp(uint64 timestamp) external {
-        _currentCheckpointTimestamp = timestamp;
-    }
-
-    function setLastCheckpointTimestamp(uint64 timestamp) external {
-        _lastCheckpointTimestamp = timestamp;
-    }
-
     function setCurrentCheckpoint(uint64 prevBeaconBalanceGwei, int64 balanceDeltasGwei) external {
         _currentCheckpoint.prevBeaconBalanceGwei = prevBeaconBalanceGwei;
         _currentCheckpoint.balanceDeltasGwei = balanceDeltasGwei;
@@ -51,7 +43,6 @@ contract EigenPodMock is IEigenPod, SemVerMixin, Test {
 
     function disableRestaking() external {
         require(!_restakingDisabled, RestakingDisabled());
-        require(_currentCheckpointTimestamp == 0, CheckpointAlreadyActive());
         _restakingDisabled = true;
         emit RestakingPermanentlyDisabled();
     }

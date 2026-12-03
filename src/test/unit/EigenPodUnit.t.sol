@@ -1723,14 +1723,20 @@ contract EigenPodUnitTests_DenebProofsAgainstPectra is EigenPodUnitTests {
 contract EigenPodUnitTests_PectraFeatures is EigenPodUnitTests {
     using LibValidator for *;
 
-    /// @dev Consolidation is only permitted once a pod has been retired
     function _disablePod(EigenPod pod) internal {
         cheats.prank(address(eigenPodManagerMock));
         pod.disableRestaking();
     }
 
-    /// @notice requestConsolidation is owner-only, requestWithdrawal allows the owner or proof submitter
-    function testFuzz_revert_invalidCaller(address invalidCaller) public {
+    /// @dev Sets a proof submitter for `pod` and returns it.
+    function _setProofSubmitter(EigenPod pod) internal returns (address proofSubmitter) {
+        proofSubmitter = cheats.addr(uint(0xC0FFEE));
+        cheats.prank(pod.podOwner());
+        pod.setProofSubmitter(proofSubmitter);
+    }
+
+    /// @notice revert when requestConsolidation and requestWithdrawal are called by an invalid caller
+    function testFuzz_revert_callerIsNotPodOwnerOrProofSubmitter(address invalidCaller) public {
         (EigenPodUser staker,) = _newEigenPodStaker(32 ether);
 
         EigenPod pod = staker.pod();
@@ -1739,7 +1745,7 @@ contract EigenPodUnitTests_PectraFeatures is EigenPodUnitTests {
         cheats.assume(invalidCaller != podOwner && invalidCaller != proofSubmitter);
 
         cheats.prank(invalidCaller);
-        cheats.expectRevert(IEigenPodErrors.OnlyEigenPodOwner.selector);
+        cheats.expectRevert(IEigenPodErrors.OnlyEigenPodOwnerOrProofSubmitter.selector);
         pod.requestConsolidation(new ConsolidationRequest[](0));
 
         cheats.prank(invalidCaller);
@@ -1802,7 +1808,6 @@ contract EigenPodUnitTests_PectraFeatures is EigenPodUnitTests {
 
         EigenPod pod = staker.pod();
         address podOwner = pod.podOwner();
-        _disablePod(pod);
 
         uint curConsolidationFee = pod.getConsolidationRequestFee();
         uint curWithdrawalFee = pod.getWithdrawalRequestFee();
@@ -1824,7 +1829,6 @@ contract EigenPodUnitTests_PectraFeatures is EigenPodUnitTests {
 
         EigenPod pod = staker.pod();
         address podOwner = pod.podOwner();
-        _disablePod(pod);
 
         ConsolidationRequest[] memory cReqs = new ConsolidationRequest[](1);
         WithdrawalRequest[] memory wReqs = new WithdrawalRequest[](1);
@@ -1850,12 +1854,13 @@ contract EigenPodUnitTests_PectraFeatures is EigenPodUnitTests {
         pod.requestWithdrawal{value: wFee}(wReqs);
     }
 
-    /// @notice Revert when the pod owner requests a consolidation while the pod is still restaking
-    function testFuzz_revert_consolidation_restakingNotDisabled(uint40 srcIndex, uint40 targetIndex) public {
+    /// @notice Revert when the target for consolidation is an INACTIVE validator (pod not disabled)
+    function testFuzz_revert_consolidationTargetInactive(uint40 srcIndex, uint40 targetIndex) public {
         (EigenPodUser staker,) = _newEigenPodStaker(32 ether);
 
         EigenPod pod = staker.pod();
         address podOwner = pod.podOwner();
+        address proofSubmitter = _setProofSubmitter(pod);
 
         uint fee = pod.getConsolidationRequestFee();
         ConsolidationRequest[] memory cReqs = new ConsolidationRequest[](1);
@@ -1863,7 +1868,58 @@ contract EigenPodUnitTests_PectraFeatures is EigenPodUnitTests {
 
         cheats.deal(podOwner, address(podOwner).balance + fee);
         cheats.prank(podOwner);
-        cheats.expectRevert(IEigenPodErrors.RestakingNotDisabled.selector);
+        cheats.expectRevert(IEigenPodErrors.ValidatorNotActiveInPod.selector);
+        pod.requestConsolidation{value: fee}(cReqs);
+
+        cheats.deal(proofSubmitter, address(proofSubmitter).balance + fee);
+        cheats.prank(proofSubmitter);
+        cheats.expectRevert(IEigenPodErrors.ValidatorNotActiveInPod.selector);
+        pod.requestConsolidation{value: fee}(cReqs);
+    }
+
+    /// @notice Revert when the target for consolidation is a WITHDRAWN validator (pod not disabled)
+    function testFuzz_revert_consolidationTargetWithdrawn(uint rand) public {
+        (EigenPodUser staker,) = _newEigenPodStaker(rand);
+        EigenPod pod = staker.pod();
+        address podOwner = pod.podOwner();
+
+        // Create an ACTIVE validator
+        (uint40[] memory validators,,) = staker.startValidators();
+        staker.verifyWithdrawalCredentials(validators);
+
+        // Exit from the beacon chain
+        staker.exitValidators(validators);
+        beaconChain.advanceEpoch_NoRewards();
+
+        // Checkpoint, setting the validator to WITHDRAWN
+        staker.startCheckpoint();
+        staker.completeCheckpoint();
+
+        uint fee = pod.getConsolidationRequestFee();
+        ConsolidationRequest[] memory cReqs = new ConsolidationRequest[](1);
+        cReqs[0] = ConsolidationRequest({srcPubkey: validators[0].toPubkey(), targetPubkey: validators[0].toPubkey()});
+
+        cheats.deal(podOwner, address(podOwner).balance + fee);
+        cheats.prank(podOwner);
+        cheats.expectRevert(IEigenPodErrors.ValidatorNotActiveInPod.selector);
+        pod.requestConsolidation{value: fee}(cReqs);
+    }
+
+    /// @notice A proof submitter cannot consolidate out of a disabled pod, even to an unverified target
+    function testFuzz_revert_consolidation_proofSubmitterWhenDisabled(uint40 srcIndex, uint40 targetIndex) public {
+        (EigenPodUser staker,) = _newEigenPodStaker(32 ether);
+
+        EigenPod pod = staker.pod();
+        address proofSubmitter = _setProofSubmitter(pod);
+        _disablePod(pod);
+
+        uint fee = pod.getConsolidationRequestFee();
+        ConsolidationRequest[] memory cReqs = new ConsolidationRequest[](1);
+        cReqs[0] = ConsolidationRequest({srcPubkey: srcIndex.toPubkey(), targetPubkey: targetIndex.toPubkey()});
+
+        cheats.deal(proofSubmitter, address(proofSubmitter).balance + fee);
+        cheats.prank(proofSubmitter);
+        cheats.expectRevert(IEigenPodErrors.OnlyEigenPodOwner.selector);
         pod.requestConsolidation{value: fee}(cReqs);
     }
 
@@ -1920,14 +1976,23 @@ contract EigenPodUnitTests_PectraFeatures is EigenPodUnitTests {
         pod.requestConsolidation{value: fee}(cReqs);
     }
 
+    /// @notice The pod owner can consolidate into ACTIVE targets of a pod that is not disabled
     function testFuzz_consolidationRequest(uint rand) public {
+        _consolidationRequest(rand, false);
+    }
+
+    /// @notice The proof submitter can consolidate into ACTIVE targets of a pod that is not disabled
+    function testFuzz_consolidationRequest_proofSubmitter(uint rand) public {
+        _consolidationRequest(rand, true);
+    }
+
+    function _consolidationRequest(uint rand, bool asProofSubmitter) internal {
         (EigenPodUser staker,) = _newEigenPodStaker(rand);
         EigenPod pod = staker.pod();
-        address podOwner = pod.podOwner();
+        address caller = asProofSubmitter ? _setProofSubmitter(pod) : pod.podOwner();
 
         (uint40[] memory validators,,) = staker.startValidators();
         staker.verifyWithdrawalCredentials(validators);
-        _disablePod(pod);
 
         ConsolidationRequest[] memory requests = new ConsolidationRequest[](validators.length);
         uint fee = pod.getConsolidationRequestFee() * requests.length;
@@ -1953,8 +2018,8 @@ contract EigenPodUnitTests_PectraFeatures is EigenPodUnitTests {
             }
         }
 
-        cheats.deal(podOwner, address(podOwner).balance + fee);
-        cheats.prank(podOwner);
+        cheats.deal(caller, address(caller).balance + fee);
+        cheats.prank(caller);
         pod.requestConsolidation{value: fee}(requests);
     }
 
@@ -2015,7 +2080,7 @@ contract EigenPodUnitTests_DisableRestaking is EigenPodUnitTests {
         eigenPod.disableRestaking();
     }
 
-    function test_disableRestaking_revert_checkpointAlreadyActive() public {
+    function test_disableRestaking_checkpointActive() public {
         (EigenPodUser staker,) = _newEigenPodStaker(32 ether);
         EigenPod pod = staker.pod();
         (uint40[] memory validators, uint64 podBalanceGwei,) = staker.startValidators();
@@ -2023,10 +2088,15 @@ contract EigenPodUnitTests_DisableRestaking is EigenPodUnitTests {
 
         cheats.deal(address(pod), podBalanceGwei * GWEI_TO_WEI);
         staker.startCheckpoint();
+        assertTrue(pod.currentCheckpointTimestamp() != 0, "checkpoint should be active");
 
         cheats.prank(address(eigenPodManagerMock));
-        cheats.expectRevert(IEigenPodErrors.CheckpointAlreadyActive.selector);
         pod.disableRestaking();
+        assertTrue(pod.restakingDisabled(), "pod should be disabled");
+
+        CheckpointProofs memory proofs = beaconChain.getCheckpointProofs(validators, pod.currentCheckpointTimestamp());
+        cheats.expectRevert(IEigenPodErrors.RestakingDisabled.selector);
+        pod.verifyCheckpointProofs({balanceContainerProof: proofs.balanceContainerProof, proofs: proofs.balanceProofs});
     }
 
     function test_disableRestaking_legacyCheckpointSnapshot() public {
@@ -2035,7 +2105,7 @@ contract EigenPodUnitTests_DisableRestaking is EigenPodUnitTests {
 
         _disableRestaking();
 
-        assertTrue(eigenPod.restakingDisabled(), "freshness should be enforced by the EigenPodManager");
+        assertTrue(eigenPod.restakingDisabled(), "pod should be disabled");
     }
 
     function test_disableRestaking_success() public {
@@ -2057,6 +2127,34 @@ contract EigenPodUnitTests_DisableRestaking is EigenPodUnitTests {
             validatorIndices: new uint40[](0),
             validatorFieldsProofs: new bytes[](0),
             validatorFields: new bytes32[][](0)
+        });
+    }
+
+    /// @notice A disabled pod with an open checkpoint rejects an otherwise valid stale balance proof
+    function test_verifyStaleBalance_revert_restakingDisabled_checkpointActive() public {
+        (EigenPodUser staker,) = _newEigenPodStaker(32 ether);
+        EigenPod pod = staker.pod();
+        (uint40[] memory validators, uint64 podBalanceGwei,) = staker.startValidators();
+        staker.verifyWithdrawalCredentials(validators);
+
+        // Open a checkpoint and leave it open
+        cheats.deal(address(pod), podBalanceGwei * GWEI_TO_WEI);
+        staker.startCheckpoint();
+        assertTrue(pod.currentCheckpointTimestamp() != 0, "checkpoint should be active");
+
+        // Slash a validator so a stale balance proof would otherwise be valid
+        beaconChain.slashValidators(validators, BeaconChainMock.SlashType.Minor);
+        beaconChain.advanceEpoch();
+        StaleBalanceProofs memory proofs = beaconChain.getStaleBalanceProofs(validators[0]);
+
+        cheats.prank(address(eigenPodManagerMock));
+        pod.disableRestaking();
+
+        cheats.expectRevert(IEigenPodErrors.RestakingDisabled.selector);
+        pod.verifyStaleBalance({
+            beaconTimestamp: proofs.beaconTimestamp,
+            stateRootProof: proofs.stateRootProof,
+            proof: proofs.validatorProof
         });
     }
 

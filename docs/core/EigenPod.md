@@ -160,7 +160,7 @@ Checkpoint proofs comprise the bulk of proofs submitted to an `EigenPod`. Comple
 When a checkpoint is completed, shares are updated accordingly for each of these events. OwnedShares can be withdrawn via the `DelegationManager` withdrawal queue (see [DelegationManager: Undelegating and Withdrawing](./DelegationManager.md#undelegating-and-withdrawing)), which means an `EigenPod's` checkpoint proofs also play an important role in allowing Pod Owners to exit funds from the system.
 
 _Important Notes:_
-* `EigenPods` can only have **one active checkpoint** at a given time, and once started, checkpoints **cannot be cancelled** (only completed)
+* `EigenPods` can only have **one active checkpoint** at a given time, and once started, checkpoints **cannot be cancelled** (only completed). The exception is a disabled pod: a checkpoint left open by [`disableRestaking`](#disablerestaking) can never be completed (see below)
 * Checkpoint proofs are based entirely off of _current balance_ proofs. Even though partial/full withdrawals are processed via checkpoint proofs, this system does NOT use withdrawal proofs.
 
 _Methods:_
@@ -206,6 +206,7 @@ This guarantee means that, if we use the checkpoint to sum up the beacon chain b
 *Requirements*:
 * Caller MUST be EITHER the Pod Owner or Proof Submitter
 * Pause status MUST NOT be set: `PAUSED_START_CHECKPOINT`
+* Restaking MUST NOT be disabled (see [`disableRestaking`](#disablerestaking))
 * A checkpoint MUST NOT be active (`currentCheckpointTimestamp == 0`)
 * The last checkpoint completed MUST NOT have been started in the current block (`lastCheckpointTimestamp != block.timestamp`)
 * If `revertIfNoBalance == true`, the pod's native ETH balance MUST contain some nonzero value not already accounted for in the _Pod Owner's_ shares
@@ -257,6 +258,7 @@ Each valid proof submitted decreases the _current checkpoint's_ `proofsRemaining
 
 *Requirements*:
 * Pause status MUST NOT be set: `PAUSED_EIGENPODS_VERIFY_CHECKPOINT_PROOFS`
+* Restaking MUST NOT be disabled: `restakingDisabled` is false
 * A checkpoint MUST currently be active (`currentCheckpointTimestamp != 0`)
 * `balanceContainerProof` MUST contain a valid merkle proof of the beacon chain's balances container against `_currentCheckpoint.beaconBlockRoot`
 * Each `proof` in `proofs` MUST contain a valid merkle proof of the validator's `balanceRoot` against `balanceContainerProof.balanceContainerRoot`
@@ -309,6 +311,7 @@ If these requirements are met and the proofs are valid against a beacon block ro
 *Requirements*:
 * Pause status MUST NOT be set: `PAUSED_START_CHECKPOINT`
 * Pause status MUST NOT be set: `PAUSED_VERIFY_STALE_BALANCE`
+* Restaking MUST NOT be disabled (see [`disableRestaking`](#disablerestaking))
 * A checkpoint MUST NOT be active (`currentCheckpointTimestamp == 0`)
 * The last checkpoint completed MUST NOT be the current block
 * For the validator given by `proof.validatorFields`:
@@ -333,7 +336,7 @@ Methods for interacting with predeploys introduced in Pectra. See supplemental d
 /// SEE FULL METHOD DOCS IN IEigenPod.sol
 function requestConsolidation(
     ConsolidationRequest[] calldata requests
-) external payable onlyEigenPodOwner;
+) external payable onlyOwnerOrProofSubmitter;
 
 /**
  * @param srcPubkey the pubkey of the source validator for the consolidation
@@ -353,14 +356,14 @@ struct ConsolidationRequest {
 function getConsolidationRequestFee() external view returns (uint256);
 ```
 
-This method allows the pod owner of a disabled pod to submit validator consolidation requests via the [EIP-7521](https://eips.ethereum.org/EIPS/eip-7251) predeploy. Consolidation requests come in two forms:
+This method allows the pod owner or proof submitter to submit validator consolidation requests via the [EIP-7521](https://eips.ethereum.org/EIPS/eip-7251) predeploy. Consolidation requests come in two forms:
 * "Switch requests" will switch a validator's withdrawal credentials from the 0x01 "eth1" prefix to the 0x02 "compounding" prefix. For a switch request, `srcPubkey == targetPubkey`.
 * Standard requests will consolidate a source validator's balance _into_ a target 0x02 validator. For a standard request, `srcPubkey != targetPubkey`.
 
 In order to initiate a consolidation request ([basic how-to guide here]((https://hackmd.io/uijo9RSnSMOmejK1aKH0vw?view#How-to-use-these-methods))):
 * The predeploy requires a fee for each request. The current fee for the block can be queried using `getConsolidationRequestFee`. This should be multiplied for each request in the passed-in `requests` array and provided as `msg.value`. The predeploy updates its fee each block depending on how many consolidation requests are queued vs how many are processed.
     * Note that any unused fee is transferred back to `msg.sender` at the end of this method.
-* Restaking MUST be permanently disabled for the pod (see `EigenPodManager.disablePod`)
+* If the pod is not disabled, the `target` validator MUST have verified withdrawal credentials (`getValidatorStatus` returns `ACTIVE`). Once the pod is disabled (see `EigenPodManager.disablePod`), the target is not checked, so the Pod Owner can consolidate out to any validator.
 * For standard requests, the `target` validator MUST have 0x02 withdrawal credentials on the beacon chain.
 
 When a standard consolidation is completed on the beacon chain, the source validator's balance will be transferred to the target validator. For all intents and purposes, the source validator will appear to have "exited" - its exit epoch and withdrawable epoch are set, and its balance drops to zero.
@@ -372,12 +375,13 @@ Note that the beacon chain may "skip" a consolidation request for many reasons. 
 * If excess `msg.value` was provided, transfer the remainder back to `msg.sender`
 
 *Requirements*:
-* Caller MUST be the Pod Owner
-* Restaking MUST be disabled: `restakingDisabled` is true
+* Caller MUST be EITHER the Pod Owner or Proof Submitter
+    * If restaking is disabled (`restakingDisabled` is true), caller MUST be the Pod Owner
 * Pause status MUST NOT be set: `PAUSED_CONSOLIDATIONS`
 * `msg.value` MUST be at least `getConsolidationRequestFee() * requests.length`
 * For each `request` in `requests`:
     * `request.srcPubkey` and `request.targetPubkey` MUST have a length of 48
+    * If restaking is not disabled, `request.targetPubkey` MUST correspond to a validator whose withdrawal credentials are proven to point at the pod (`VALIDATOR_STATUS.ACTIVE`)
 * If excess `msg.value` was provided, the transfer of the excess back to `msg.sender` MUST succeed.
 
 #### `requestWithdrawal`
@@ -553,7 +557,7 @@ function disableRestaking() external onlyEigenPodManager
 
 Called by the `EigenPodManager` during [`disablePod`](./EigenPodManager.md#disablepod). Permanently disables restaking for this pod; this cannot be undone.
 
-Once disabled, `stake`, `verifyWithdrawalCredentials`, `startCheckpoint` and `withdrawRestakedBeaconChainETH` revert, so the pod no longer tracks shares. `requestWithdrawal` no longer requires validators to be `ACTIVE` in the pod, and `requestConsolidation` becomes available (Pod Owner only).
+Once disabled, `stake`, `verifyWithdrawalCredentials`, `startCheckpoint`, `verifyStaleBalance`, `verifyCheckpointProofs` and `withdrawRestakedBeaconChainETH` revert, so the pod no longer tracks shares. A checkpoint that is open when the pod is disabled is abandoned and can never be completed: its balance changes are never applied to shares or to the beacon chain slashing factor. `requestWithdrawal` and `requestConsolidation` no longer require validators to be `ACTIVE` in the pod, so the Pod Owner can exit or consolidate out validators that were never verified. `requestConsolidation` on a disabled pod is restricted to the Pod Owner.
 
 *Effects:*
 * Sets `restakingDisabled` to true
@@ -562,7 +566,6 @@ Once disabled, `stake`, `verifyWithdrawalCredentials`, `startCheckpoint` and `wi
 *Requirements:*
 * Caller MUST be the `EigenPodManager`
 * Restaking MUST NOT already be disabled
-* The pod MUST NOT have an active checkpoint
 
 #### `withdrawDisabledPodETH`
 
