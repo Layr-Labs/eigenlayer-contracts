@@ -123,6 +123,9 @@ abstract contract AllocationManagerStorage is IAllocationManagerStorage {
     /// @notice Returns the address that can slash a given operator set.
     mapping(bytes32 operatorSetKey => SlasherParams params) internal _slashers;
 
+    /// @notice Per-strategy pause flag. Bit 0 pauses allocations, bit 1 pauses slashing (see `PauseAction`).
+    mapping(IStrategy strategy => uint8 flag) internal _strategyPaused;
+
     // Construction
 
     constructor(
@@ -141,5 +144,5 @@ abstract contract AllocationManagerStorage is IAllocationManagerStorage {
     /// @dev This empty reserved space is put in place to allow future versions to add new
     /// variables without shifting down storage in the inheritance chain.
     /// See https://docs.openzeppelin.com/contracts/4.x/upgradeable#storage_gaps
-    uint256[33] private __gap;
+    uint256[32] private __gap;
 }

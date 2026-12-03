@@ -68,9 +68,19 @@ interface IAllocationManagerErrors {
 
     /// @dev Thrown when an operator set does not have a slasher set
     error SlasherNotSet();
+    /// @dev Thrown when increasing an allocation to a strategy whose allocations are paused.
+    error StrategyAllocationsPaused();
 }
 
 interface IAllocationManagerTypes {
+    /// @notice Actions that can be paused per strategy. The value is the action's bit index in the pause flag.
+    /// @param ALLOCATION Bit 0. When set, allocation increases to the strategy revert. Deallocations still work.
+    /// @param SLASHING Bit 1. When set, `slashOperator` skips the strategy and emits `StrategySlashingSkipped`.
+    enum PauseAction {
+        ALLOCATION,
+        SLASHING
+    }
+
     /// @notice Defines allocation information from a strategy to an operator set, for an operator
     /// @param currentMagnitude the current magnitude allocated from the strategy to the operator set
     /// @param pendingDiff a pending change in magnitude, if it exists (0 otherwise)
@@ -196,6 +206,12 @@ interface IAllocationManagerEvents is IAllocationManagerTypes {
 
     /// @notice Emitted when an operator set's slasher is migrated.
     event SlasherMigrated(OperatorSet operatorSet, address slasher);
+
+    /// @notice Emitted when the per-strategy pause flag of `strategy` is set to `flag`.
+    event StrategyPauseStatusSet(address indexed account, IStrategy indexed strategy, uint8 flag);
+
+    /// @notice Emitted when `slashOperator` skips `strategy` because slashing is paused for it.
+    event StrategySlashingSkipped(address indexed operator, OperatorSet operatorSet, IStrategy indexed strategy);
 
     /// @notice Emitted when an operator's magnitude is updated for a given operatorSet and strategy
     event AllocationUpdated(
@@ -503,9 +519,35 @@ interface IAllocationManagerActions is IAllocationManagerErrors, IAllocationMana
     function migrateSlashers(
         OperatorSet[] memory operatorSets
     ) external;
+
+    /// @notice Pauses actions for a single strategy. Callable only by a pauser.
+    /// @param strategy The strategy to pause actions for.
+    /// @param flag The new pause flag. Bit 0 pauses allocations, bit 1 pauses slashing (see `PauseAction`).
+    /// @dev Mirrors `Pausable.pause`: `flag` must keep every bit already set, and may not exceed 3.
+    function pause(
+        IStrategy strategy,
+        uint8 flag
+    ) external;
+
+    /// @notice Unpauses actions for a single strategy. Callable only by the unpauser.
+    /// @param strategy The strategy to unpause actions for.
+    /// @param flag The new pause flag.
+    /// @dev Mirrors `Pausable.unpause`: `flag` may only clear bits that are currently set.
+    function unpause(
+        IStrategy strategy,
+        uint8 flag
+    ) external;
 }
 
 interface IAllocationManagerView is IAllocationManagerErrors, IAllocationManagerEvents, IAllocationManagerStorage {
+    /// @notice Returns true if `action` is paused for `strategy`.
+    /// @param strategy The strategy to query.
+    /// @param action The action to query.
+    function paused(
+        IStrategy strategy,
+        PauseAction action
+    ) external view returns (bool);
+
     ///
     ///                         VIEW FUNCTIONS
     ///

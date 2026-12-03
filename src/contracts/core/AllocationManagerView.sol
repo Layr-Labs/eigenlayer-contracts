@@ -464,6 +464,14 @@ contract AllocationManagerView layout at 151 is IAllocationManagerView, Allocati
     }
 
     /// @inheritdoc IAllocationManagerView
+    function paused(
+        IStrategy strategy,
+        PauseAction action
+    ) external view returns (bool) {
+        return (_strategyPaused[strategy] & (1 << uint8(action))) != 0;
+    }
+
+    /// @inheritdoc IAllocationManagerView
     function getRedistributionRecipient(
         OperatorSet memory operatorSet
     ) public view returns (address) {

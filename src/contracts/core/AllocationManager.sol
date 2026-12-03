@@ -143,6 +143,9 @@ contract AllocationManager is
                         allocation.effectBlock = uint32(block.number);
                     }
                 } else if (allocation.pendingDiff > 0) {
+                    // Allocation increases to a strategy with paused allocations revert.
+                    require(!_isStrategyPaused(strategy, PauseAction.ALLOCATION), StrategyAllocationsPaused());
+
                     // Allocation immediately consumes available magnitude, but the additional
                     // magnitude does not become slashable until after the allocation delay
                     info.encumberedMagnitude = _addInt128(info.encumberedMagnitude, allocation.pendingDiff);
@@ -398,9 +401,48 @@ contract AllocationManager is
         }
     }
 
+    /// @inheritdoc IAllocationManagerActions
+    function pause(
+        IStrategy strategy,
+        uint8 flag
+    ) external onlyPauser {
+        uint8 current = _strategyPaused[strategy];
+        // Only two actions exist, and a pause may only add bits.
+        require(flag <= 3 && (flag & current) == current, InvalidNewPausedStatus());
+        _setStrategyPaused(strategy, flag);
+    }
+
+    /// @inheritdoc IAllocationManagerActions
+    function unpause(
+        IStrategy strategy,
+        uint8 flag
+    ) external onlyUnpauser {
+        uint8 current = _strategyPaused[strategy];
+        // An unpause may only clear bits.
+        require((flag & ~current) == 0, InvalidNewPausedStatus());
+        _setStrategyPaused(strategy, flag);
+    }
+
     ///
     ///                         INTERNAL FUNCTIONS
     ///
+
+    /// @dev Sets the per-strategy pause flag of `strategy`.
+    function _setStrategyPaused(
+        IStrategy strategy,
+        uint8 flag
+    ) internal {
+        _strategyPaused[strategy] = flag;
+        emit StrategyPauseStatusSet(msg.sender, strategy, flag);
+    }
+
+    /// @dev Returns true if `action` is paused for `strategy`.
+    function _isStrategyPaused(
+        IStrategy strategy,
+        PauseAction action
+    ) internal view returns (bool) {
+        return (_strategyPaused[strategy] & (1 << uint8(action))) != 0;
+    }
 
     /// @dev Slashes an operator.
     /// @param params The slashing parameters. See IAllocationManager.sol#slashOperator for specifics.
@@ -443,7 +485,14 @@ contract AllocationManager is
                 continue;
             }
 
-            // 3. Calculate the amount of magnitude being slashed, and subtract from
+            // 3. Skip if slashing is paused for this strategy. Other strategies in the same call are
+            // still slashed; `wadSlashed[i]` and `shares[i]` stay 0.
+            if (_isStrategyPaused(params.strategies[i], PauseAction.SLASHING)) {
+                emit StrategySlashingSkipped(params.operator, operatorSet, params.strategies[i]);
+                continue;
+            }
+
+            // 4. Calculate the amount of magnitude being slashed, and subtract from
             // the operator's currently-allocated magnitude, as well as the strategy's
             // max and encumbered magnitudes
             uint64 slashedMagnitude = uint64(uint256(allocation.currentMagnitude).mulWadRoundUp(params.wadsToSlash[i]));
@@ -454,7 +503,7 @@ contract AllocationManager is
             info.maxMagnitude -= slashedMagnitude;
             info.encumberedMagnitude -= slashedMagnitude;
 
-            // 4. If there is a pending deallocation, reduce the pending deallocation proportionally.
+            // 5. If there is a pending deallocation, reduce the pending deallocation proportionally.
             // This ensures that when the deallocation is completed, less magnitude is freed.
             if (allocation.pendingDiff < 0) {
                 uint64 slashedPending =
@@ -470,7 +519,7 @@ contract AllocationManager is
                 );
             }
 
-            // 5. Update state
+            // 6. Update state
             _updateAllocationInfo(params.operator, operatorSet.key(), params.strategies[i], info, allocation);
 
             // Emit an event for the updated allocation
@@ -484,7 +533,7 @@ contract AllocationManager is
 
             _updateMaxMagnitude(params.operator, params.strategies[i], info.maxMagnitude);
 
-            // 6. Slash operators shares in the DelegationManager
+            // 7. Slash operators shares in the DelegationManager
             shares[i] = delegation.slashOperatorShares({
                 operator: params.operator,
                 operatorSet: operatorSet,
@@ -869,6 +918,15 @@ contract AllocationManager is
 
     /// External View Functions
     /// These functions are delegated to the view implementation
+
+    /// @inheritdoc IAllocationManagerView
+    function paused(
+        IStrategy,
+        PauseAction
+    ) external view returns (bool isPaused) {
+        _delegateView(viewImplementation);
+        isPaused;
+    }
 
     /// @inheritdoc IAllocationManagerView
     function getOperatorSetCount(
