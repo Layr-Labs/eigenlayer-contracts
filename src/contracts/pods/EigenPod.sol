@@ -297,8 +297,6 @@ contract EigenPod is Initializable, ReentrancyGuardUpgradeable, EigenPodPausingC
         ConsolidationRequest[] calldata requests
     ) external payable onlyWhenNotPaused(PAUSED_CONSOLIDATIONS) onlyOwnerOrProofSubmitter {
         bool disabled = restakingDisabled;
-        // Only the pod owner may consolidate out of a disabled pod, since the target is not checked.
-        if (disabled) require(msg.sender == podOwner, OnlyEigenPodOwner());
 
         uint256 fee = getConsolidationRequestFee();
         uint256 totalFee = fee * requests.length;
@@ -310,10 +308,11 @@ contract EigenPod is Initializable, ReentrancyGuardUpgradeable, EigenPodPausingC
             bytes32 sourcePubkeyHash = _calcPubkeyHash(request.srcPubkey);
             bytes32 targetPubkeyHash = _calcPubkeyHash(request.targetPubkey);
 
-            // Ensure target has verified withdrawal credentials pointed at this pod if pod isn't disabled.
-            // Disabled pods may consolidate to any target.
-            if (!disabled) {
-                require(validatorStatus(targetPubkeyHash) == VALIDATOR_STATUS.ACTIVE, ValidatorNotActiveInPod());
+            // Ensure target has verified withdrawal credentials pointed at this pod. On a disabled pod,
+            // the pod owner may also consolidate to any other target; the proof submitter may not.
+            if (validatorStatus(targetPubkeyHash) != VALIDATOR_STATUS.ACTIVE) {
+                require(disabled, ValidatorNotActiveInPod());
+                require(msg.sender == podOwner, OnlyEigenPodOwner());
             }
 
             // Call the predeploy

@@ -317,9 +317,9 @@ interface IEigenPod is IEigenPodErrors, IEigenPodEvents {
     /// of the validators to be consolidated
     /// @dev If the pod is not disabled, the target validator MUST have ACTIVE (proven) withdrawal
     /// credentials pointed at the pod. This prevents cross-pod consolidations.
-    /// @dev If the pod is disabled, the target is not checked, so the owner can consolidate out to any
-    /// validator. Only the pod owner may call in this case, since a consolidation can then move value
-    /// out of the pod to any external validator; a proof submitter reverts with `OnlyEigenPodOwner`.
+    /// @dev If the pod is disabled, the owner can also consolidate out to any other validator. Only the
+    /// pod owner may do so, since such a consolidation can move value out of the pod to any external
+    /// validator; a proof submitter reverts with `OnlyEigenPodOwner` unless the target is ACTIVE.
     /// @dev The consolidation request predeploy requires a fee is sent with each request;
     /// this is pulled from msg.value. After submitting all requests, any remaining fee is
     /// refunded to the caller by calling its fallback function.

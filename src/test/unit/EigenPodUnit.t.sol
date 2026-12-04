@@ -1905,7 +1905,7 @@ contract EigenPodUnitTests_PectraFeatures is EigenPodUnitTests {
         pod.requestConsolidation{value: fee}(cReqs);
     }
 
-    /// @notice A proof submitter cannot consolidate out of a disabled pod, even to an unverified target
+    /// @notice A proof submitter cannot consolidate out of a disabled pod to an unverified target
     function testFuzz_revert_consolidation_proofSubmitterWhenDisabled(uint40 srcIndex, uint40 targetIndex) public {
         (EigenPodUser staker,) = _newEigenPodStaker(32 ether);
 
@@ -1986,13 +1986,28 @@ contract EigenPodUnitTests_PectraFeatures is EigenPodUnitTests {
         _consolidationRequest(rand, true);
     }
 
+    /// @notice The pod owner can still consolidate into ACTIVE targets of a disabled pod
+    function testFuzz_consolidationRequest_disabled(uint rand) public {
+        _consolidationRequest(rand, false, true);
+    }
+
+    /// @notice The proof submitter can still consolidate into ACTIVE targets of a disabled pod
+    function testFuzz_consolidationRequest_proofSubmitter_disabled(uint rand) public {
+        _consolidationRequest(rand, true, true);
+    }
+
     function _consolidationRequest(uint rand, bool asProofSubmitter) internal {
+        _consolidationRequest(rand, asProofSubmitter, false);
+    }
+
+    function _consolidationRequest(uint rand, bool asProofSubmitter, bool disablePod) internal {
         (EigenPodUser staker,) = _newEigenPodStaker(rand);
         EigenPod pod = staker.pod();
         address caller = asProofSubmitter ? _setProofSubmitter(pod) : pod.podOwner();
 
         (uint40[] memory validators,,) = staker.startValidators();
         staker.verifyWithdrawalCredentials(validators);
+        if (disablePod) _disablePod(pod);
 
         ConsolidationRequest[] memory requests = new ConsolidationRequest[](validators.length);
         uint fee = pod.getConsolidationRequestFee() * requests.length;
@@ -2234,9 +2249,15 @@ contract EigenPodUnitTests_DisableRestaking is EigenPodUnitTests {
     function test_requestConsolidation_revert_proofSubmitterWhenDisabled() public {
         _disableRestaking();
 
+        // The target was never verified to the pod
+        ConsolidationRequest[] memory requests = new ConsolidationRequest[](1);
+        requests[0] = ConsolidationRequest({srcPubkey: new bytes(48), targetPubkey: new bytes(48)});
+
+        uint fee = eigenPod.getConsolidationRequestFee();
+        cheats.deal(defaultProofSubmitter, fee);
         cheats.prank(defaultProofSubmitter);
         cheats.expectRevert(IEigenPodErrors.OnlyEigenPodOwner.selector);
-        eigenPod.requestConsolidation(new ConsolidationRequest[](0));
+        eigenPod.requestConsolidation{value: fee}(requests);
     }
 
     function test_requestWithdrawal_allowsProofSubmitterWhenDisabled() public {

@@ -363,7 +363,7 @@ This method allows the pod owner or proof submitter to submit validator consolid
 In order to initiate a consolidation request ([basic how-to guide here]((https://hackmd.io/uijo9RSnSMOmejK1aKH0vw?view#How-to-use-these-methods))):
 * The predeploy requires a fee for each request. The current fee for the block can be queried using `getConsolidationRequestFee`. This should be multiplied for each request in the passed-in `requests` array and provided as `msg.value`. The predeploy updates its fee each block depending on how many consolidation requests are queued vs how many are processed.
     * Note that any unused fee is transferred back to `msg.sender` at the end of this method.
-* If the pod is not disabled, the `target` validator MUST have verified withdrawal credentials (`getValidatorStatus` returns `ACTIVE`). Once the pod is disabled (see `EigenPodManager.disablePod`), the target is not checked, so the Pod Owner can consolidate out to any validator.
+* If the pod is not disabled, the `target` validator MUST have verified withdrawal credentials (`getValidatorStatus` returns `ACTIVE`). Once the pod is disabled (see `EigenPodManager.disablePod`), the Pod Owner can also consolidate out to any other validator. The Proof Submitter can still only consolidate into a validator with verified withdrawal credentials.
 * For standard requests, the `target` validator MUST have 0x02 withdrawal credentials on the beacon chain.
 
 When a standard consolidation is completed on the beacon chain, the source validator's balance will be transferred to the target validator. For all intents and purposes, the source validator will appear to have "exited" - its exit epoch and withdrawable epoch are set, and its balance drops to zero.
@@ -376,12 +376,11 @@ Note that the beacon chain may "skip" a consolidation request for many reasons. 
 
 *Requirements*:
 * Caller MUST be EITHER the Pod Owner or Proof Submitter
-    * If restaking is disabled (`restakingDisabled` is true), caller MUST be the Pod Owner
 * Pause status MUST NOT be set: `PAUSED_CONSOLIDATIONS`
 * `msg.value` MUST be at least `getConsolidationRequestFee() * requests.length`
 * For each `request` in `requests`:
     * `request.srcPubkey` and `request.targetPubkey` MUST have a length of 48
-    * If restaking is not disabled, `request.targetPubkey` MUST correspond to a validator whose withdrawal credentials are proven to point at the pod (`VALIDATOR_STATUS.ACTIVE`)
+    * `request.targetPubkey` MUST correspond to a validator whose withdrawal credentials are proven to point at the pod (`VALIDATOR_STATUS.ACTIVE`), unless restaking is disabled (`restakingDisabled` is true) and the caller is the Pod Owner
 * If excess `msg.value` was provided, the transfer of the excess back to `msg.sender` MUST succeed.
 
 #### `requestWithdrawal`
@@ -557,7 +556,7 @@ function disableRestaking() external onlyEigenPodManager
 
 Called by the `EigenPodManager` during [`disablePod`](./EigenPodManager.md#disablepod). Permanently disables restaking for this pod; this cannot be undone.
 
-Once disabled, `stake`, `verifyWithdrawalCredentials`, `startCheckpoint`, `verifyStaleBalance`, `verifyCheckpointProofs` and `withdrawRestakedBeaconChainETH` revert, so the pod no longer tracks shares. A checkpoint that is open when the pod is disabled is abandoned and can never be completed: its balance changes are never applied to shares or to the beacon chain slashing factor. `requestWithdrawal` and `requestConsolidation` no longer require validators to be `ACTIVE` in the pod, so the Pod Owner can exit or consolidate out validators that were never verified. `requestConsolidation` on a disabled pod is restricted to the Pod Owner.
+Once disabled, `stake`, `verifyWithdrawalCredentials`, `startCheckpoint`, `verifyStaleBalance`, `verifyCheckpointProofs` and `withdrawRestakedBeaconChainETH` revert, so the pod no longer tracks shares. A checkpoint that is open when the pod is disabled is abandoned and can never be completed: its balance changes are never applied to shares or to the beacon chain slashing factor. `requestWithdrawal` and `requestConsolidation` no longer require validators to be `ACTIVE` in the pod, so the Pod Owner can exit or consolidate out validators that were never verified. On a disabled pod, only the Pod Owner can consolidate into a validator that was never verified; the Proof Submitter can still consolidate into `ACTIVE` validators.
 
 *Effects:*
 * Sets `restakingDisabled` to true
