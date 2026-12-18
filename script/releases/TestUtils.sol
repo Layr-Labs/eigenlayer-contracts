@@ -1057,7 +1057,7 @@ library TestUtils {
     ) internal {
         vm.label(address(eigenPodManager), type(EigenPodManager).name);
         vm.expectRevert(errInit);
-        eigenPodManager.initialize(address(0), 0);
+        eigenPodManager.initialize(address(123), 0);
     }
 
     /// strategies/

@@ -27,6 +27,12 @@ interface IEigenPodManagerErrors {
     error LegacyWithdrawalsNotCompleted();
     /// @dev Thrown when caller is not the proof timestamp setter
     error OnlyProofTimestampSetter();
+    /// @dev Thrown when a staker without a deployed pod calls `disablePod`.
+    error EigenPodDoesNotExist();
+    /// @dev Thrown when attempting to disable with non-zero (or negative) deposit shares.
+    error DepositSharesNotZero();
+    /// @dev Thrown when attempting to credit shares after pod restaking was disabled.
+    error RestakingDisabled();
 }
 
 interface IEigenPodManagerEvents {
@@ -67,6 +73,9 @@ interface IEigenPodManagerEvents {
 
     /// @notice Emitted when the proof timestamp setter is updated
     event ProofTimestampSetterSet(address newProofTimestampSetter);
+
+    /// @notice Emitted when a pod permanently disables restaking.
+    event PodRestakingDisabled(address indexed podOwner, IEigenPod indexed pod);
 }
 
 interface IEigenPodManagerTypes {
@@ -108,6 +117,15 @@ interface IEigenPodManager is
         bytes calldata signature,
         bytes32 depositDataRoot
     ) external payable;
+
+    /// @notice Permanently disables restaking for the caller's pod. The caller MUST have no deposit shares.
+    /// @dev The DelegationManager clears the caller's queued beacon chain ETH withdrawals and reverts with
+    /// `MixedWithdrawalNotClearable` or `WithdrawalDelayNotElapsed` if one also holds another strategy or is
+    /// still slashable. Pre-slashing-upgrade (legacy) withdrawals are not checked or cleared, and can no
+    /// longer be completed afterwards; their ETH is recovered via `EigenPod.withdrawDisabledPodETH`.
+    /// @dev The pod's balance and any open checkpoint are not checked. Safety relies on slashing being
+    /// paused for the beacon chain ETH strategy in the AllocationManager.
+    function disablePod() external;
 
     /// @notice Adds any positive share delta to the pod owner's deposit shares, and delegates them to the pod
     /// owner's operator (if applicable). A negative share delta does NOT impact the pod owner's deposit shares,

@@ -90,6 +90,19 @@ contract EigenPodManager is
     }
 
     /// @inheritdoc IEigenPodManager
+    function disablePod() external onlyWhenNotPaused(PAUSED_DISABLE_POD) nonReentrant {
+        address staker = msg.sender;
+        IEigenPod pod = ownerToPod[staker];
+        require(address(pod) != address(0), EigenPodDoesNotExist());
+        require(podOwnerDepositShares[staker] == 0, DepositSharesNotZero());
+
+        // The DelegationManager checks each queued beacon chain ETH withdrawal while clearing it.
+        pod.disableRestaking();
+        delegationManager.clearQueuedWithdrawalsForDisabledPod(staker);
+        emit PodRestakingDisabled(staker, pod);
+    }
+
+    /// @inheritdoc IEigenPodManager
     function recordBeaconChainETHBalanceUpdate(
         address podOwner,
         uint256 prevRestakedBalanceWei,
@@ -168,6 +181,11 @@ contract EigenPodManager is
         uint256 shares
     ) external onlyDelegationManager nonReentrant returns (uint256, uint256) {
         require(strategy == beaconChainETHStrategy, InvalidStrategy());
+        // Blocks completing a queued withdrawal as shares once the staker's pod is disabled.
+        IEigenPod pod = ownerToPod[staker];
+        if (address(pod) != address(0)) {
+            require(!pod.restakingDisabled(), RestakingDisabled());
+        }
         return _addShares(staker, shares);
     }
 

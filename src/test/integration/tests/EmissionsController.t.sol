@@ -226,7 +226,7 @@ contract Integration_EmissionsController_E2E is Integration_EmissionsController_
         check_pressButton_State(distributionIds, distributions, processed, numDistributions);
 
         // 4. Sweep
-        bool expectedSwept = emissionsController.totalWeight() < 10_000;
+        bool expectedSwept = !emissionsController.isButtonPressable() && EIGEN.balanceOf(address(emissionsController)) != 0;
         bool swept = ic.sweep();
         check_sweep_State(distributionIds, distributions, swept, expectedSwept);
 
@@ -257,7 +257,7 @@ contract Integration_EmissionsController_E2E is Integration_EmissionsController_
         check_pressButton_State(distributionIds, updatedDistributions, processed, numDistributions);
 
         // 5. Sweep
-        bool expectedSwept = emissionsController.totalWeight() < 10_000;
+        bool expectedSwept = !emissionsController.isButtonPressable() && EIGEN.balanceOf(address(emissionsController)) != 0;
         bool swept = ic.sweep();
         check_sweep_State(distributionIds, updatedDistributions, swept, expectedSwept);
 
@@ -312,7 +312,7 @@ contract Integration_EmissionsController_E2E is Integration_EmissionsController_
         check_pressButton_State(distributionIds, distributions, processed, numDistributions);
 
         // 5. Sweep
-        bool expectedSwept = emissionsController.totalWeight() < 10_000;
+        bool expectedSwept = !emissionsController.isButtonPressable() && EIGEN.balanceOf(address(emissionsController)) != 0;
         bool swept = ic.sweep();
         check_sweep_State(distributionIds, distributions, swept, expectedSwept);
 
@@ -329,12 +329,13 @@ contract Integration_EmissionsController_E2E is Integration_EmissionsController_
     function testFuzz_addDists_pressButton_allDistributionTypes(uint24 r) public rand(r) {
         (uint64 startEpoch,,) = _genRandParams();
 
-        DistributionType[] memory types = new DistributionType[](5);
+        DistributionType[] memory types = new DistributionType[](6);
         types[0] = DistributionType.RewardsForAllEarners;
         types[1] = DistributionType.OperatorSetTotalStake;
         types[2] = DistributionType.OperatorSetUniqueStake;
         types[3] = DistributionType.EigenDA;
         types[4] = DistributionType.Manual;
+        types[5] = DistributionType.Burn;
         uint16 totalWeight = uint16(_randUint({min: types.length, max: 10_000}));
 
         // 1. Add distributions with all types
@@ -366,7 +367,9 @@ contract Integration_EmissionsController_E2E is Integration_EmissionsController_
         uint numToDisable = _randUint({min: 1, max: numDistributions - 1}); // At least 1 disabled, at least 1 enabled
 
         for (uint i = 0; i < numDistributions; ++i) {
-            types[i] = DistributionType(uint8(_randUint({min: 1, max: 5}))); // Non-disabled types
+            // Exclude Burn because this test later rewrites distributions to Disabled,
+            // and Disabled still needs a non-empty rewards submission array.
+            types[i] = DistributionType(uint8(_randUint({min: 1, max: uint8(DistributionType.Manual)}))); // Non-disabled types
         }
 
         // 1. Add distributions (all enabled)
@@ -404,7 +407,7 @@ contract Integration_EmissionsController_E2E is Integration_EmissionsController_
         // Generate random distribution types (non-disabled)
         DistributionType[] memory types = new DistributionType[](numDistributions);
         for (uint i = 0; i < numDistributions; ++i) {
-            types[i] = DistributionType(uint8(_randUint({min: 1, max: 5})));
+            types[i] = DistributionType(uint8(_randUint({min: 1, max: uint8(type(DistributionType).max)})));
         }
 
         // 1. Add distributions with staggered start epochs
@@ -440,7 +443,7 @@ contract Integration_EmissionsController_E2E is Integration_EmissionsController_
         // Generate random distribution types (non-disabled)
         DistributionType[] memory types = new DistributionType[](numDistributions);
         for (uint i = 0; i < numDistributions; ++i) {
-            types[i] = DistributionType(uint8(_randUint({min: 1, max: 5})));
+            types[i] = DistributionType(uint8(_randUint({min: 1, max: uint8(type(DistributionType).max)})));
         }
 
         // 1. Add distributions (all have totalEpochs = 1 by default, meaning they end after first epoch)
@@ -491,7 +494,7 @@ contract Integration_EmissionsController_E2E is Integration_EmissionsController_
         // Generate random distribution types (non-disabled)
         DistributionType[] memory types = new DistributionType[](numDistributions);
         for (uint i = 0; i < numDistributions; ++i) {
-            types[i] = DistributionType(uint8(_randUint({min: 1, max: 5})));
+            types[i] = DistributionType(uint8(_randUint({min: 1, max: uint8(type(DistributionType).max)})));
         }
 
         // 1. Add distributions
@@ -566,5 +569,62 @@ contract Integration_EmissionsController_E2E is Integration_EmissionsController_
         // so sweep should return false (nothing to sweep)
         bool swept = ic.sweep();
         assertFalse(swept, "Should not sweep when no emissions were minted");
+    }
+}
+
+/// @notice Burn distributions against the real `Eigen` and `BackingEigen` contracts, with bEIGEN transfer
+/// restrictions still enabled. Burning requires `allowedFrom[emissionsController]` on bEIGEN.
+contract Integration_EmissionsController_Burn is Integration_EmissionsController_Base {
+    /// @dev Adds a single Burn distribution with full weight and warps to its start epoch.
+    /// @return restrictionsEnabled Whether bEIGEN transfer restrictions are enabled. They are enabled locally
+    /// and already disabled on mainnet, where the `allowedFrom` permission is not needed to burn.
+    function _addBurnDistribution_warp() internal returns (bool restrictionsEnabled) {
+        uint64 startEpoch = uint64(_randUint({min: 0, max: 100}));
+        DistributionType[] memory types = new DistributionType[](1);
+        types[0] = DistributionType.Burn;
+        (uint[] memory distributionIds, Distribution[] memory distributions) =
+            ic.addDistributionsWithTypes(operatorSets, strategies, types, startEpoch, 10_000);
+        check_addDists_State(distributionIds, distributions, 10_000);
+
+        ic.warpToEpoch(startEpoch);
+        check_warpToEpoch_State(startEpoch);
+
+        return block.timestamp <= BackingEigen(address(bEIGEN)).transferRestrictionsDisabledAfter();
+    }
+
+    function testFuzz_addBurnDist_pressButton_burnsEmissions(uint24 r) public rand(r) {
+        // 1. Add a Burn distribution and warp to its start epoch.
+        bool restrictionsEnabled = _addBurnDistribution_warp();
+        BackingEigen backingEigen = BackingEigen(address(bEIGEN));
+        if (restrictionsEnabled) {
+            assertTrue(backingEigen.allowedFrom(address(emissionsController)), "emissions controller should be allowed to burn bEIGEN");
+        }
+
+        uint bEigenSupplyBefore = backingEigen.totalSupply();
+        uint eigenBackingBefore = backingEigen.balanceOf(address(EIGEN));
+
+        // 2. Press button: the epoch's emissions are minted, wrapped, unwrapped, and burned.
+        uint processed = ic.pressButton(1);
+        assertEq(processed, 1, "burn distribution should be processed");
+
+        assertEq(backingEigen.totalSupply(), bEigenSupplyBefore, "minted bEIGEN should be burned");
+        assertEq(backingEigen.balanceOf(address(EIGEN)), eigenBackingBefore, "EIGEN backing should be unchanged");
+        assertEq(EIGEN.balanceOf(address(emissionsController)), 0, "controller should not retain EIGEN");
+        assertEq(backingEigen.balanceOf(address(emissionsController)), 0, "controller should not retain bEIGEN");
+    }
+
+    function testFuzz_addBurnDist_revokeAllowedFrom_pressButton_reverts(uint24 r) public rand(r) {
+        // 1. Add a Burn distribution and warp to its start epoch.
+        // The permission only matters while bEIGEN transfer restrictions are enabled.
+        if (!_addBurnDistribution_warp()) return;
+
+        // 2. Revoke the emissions controller's bEIGEN `allowedFrom` permission.
+        BackingEigen backingEigen = BackingEigen(address(bEIGEN));
+        cheats.prank(backingEigen.owner());
+        backingEigen.setAllowedFrom(address(emissionsController), false);
+
+        // 3. Press button reverts: with restrictions enabled, the controller cannot burn its bEIGEN.
+        vm.expectRevert("BackingEigen._beforeTokenTransfer: from or to must be whitelisted");
+        emissionsController.pressButton(1);
     }
 }

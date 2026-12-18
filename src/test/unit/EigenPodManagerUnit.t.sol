@@ -27,6 +27,7 @@ contract EigenPodManagerUnitTests is EigenLayerUnitTestSetup, IEigenPodManagerEv
 
     // Constants
     uint public constant GWEI_TO_WEI = 1e9;
+    uint8 public constant PAUSED_DISABLE_POD = 11;
     address public defaultStaker = address(this);
     IEigenPod public defaultPod;
     address public initialOwner = address(this);
@@ -228,6 +229,125 @@ contract EigenPodManagerUnitTests_StakeTests is EigenPodManagerUnitTests {
     }
 }
 
+contract EigenPodManagerUnitTests_DisablePodTests is EigenPodManagerUnitTests {
+    using Math for uint;
+
+    EigenPodManagerWrapper public eigenPodManagerWrapper;
+
+    function setUp() public virtual override {
+        super.setUp();
+
+        eigenPodManagerWrapper =
+            new EigenPodManagerWrapper(ethPOSMock, eigenPodBeacon, IDelegationManager(address(delegationManagerMock)), pauserRegistry);
+        eigenLayerProxyAdmin.upgrade(ITransparentUpgradeableProxy(payable(address(eigenPodManager))), address(eigenPodManagerWrapper));
+    }
+
+    function test_disablePod_revert_paused() public deployPodForStaker(defaultStaker) {
+        cheats.prank(pauser);
+        eigenPodManager.pause(2**PAUSED_DISABLE_POD);
+
+        cheats.expectRevert(IPausable.CurrentlyPaused.selector);
+        eigenPodManager.disablePod();
+    }
+
+    function test_disablePod_revert_podDoesNotExist() public {
+        cheats.expectRevert(IEigenPodManagerErrors.EigenPodDoesNotExist.selector);
+        eigenPodManager.disablePod();
+    }
+
+    function test_disablePod_revert_depositSharesNotZero() public {
+        _initializePodWithShares(defaultStaker, 1);
+
+        cheats.expectRevert(IEigenPodManagerErrors.DepositSharesNotZero.selector);
+        eigenPodManager.disablePod();
+    }
+
+    function test_disablePod_revert_negativeDepositShares() public {
+        _initializePodWithShares(defaultStaker, -1);
+
+        cheats.expectRevert(IEigenPodManagerErrors.DepositSharesNotZero.selector);
+        eigenPodManager.disablePod();
+    }
+
+    function test_disablePod_revert_alreadyDisabled() public deployPodForStaker(defaultStaker) {
+        eigenPodManager.disablePod();
+
+        cheats.expectRevert(IEigenPodErrors.RestakingDisabled.selector);
+        eigenPodManager.disablePod();
+    }
+
+    function test_disablePod_disablesPodAndClearsQueuedWithdrawals() public deployPodForStaker(defaultStaker) {
+        eigenPodManager.disablePod();
+
+        assertTrue(defaultPod.restakingDisabled(), "pod should be disabled");
+        assertEq(
+            DelegationManagerMock(payable(address(delegationManagerMock))).lastClearedDisabledPodStaker(),
+            defaultStaker,
+            "queued withdrawals should be cleared"
+        );
+    }
+
+    function test_disablePod_neverCheckpointed() public deployPodForStaker(defaultStaker) {
+        assertEq(defaultPod.lastCheckpointTimestamp(), 0, "pod should never have completed a checkpoint");
+
+        eigenPodManager.disablePod();
+
+        assertTrue(defaultPod.restakingDisabled(), "pod should be disabled");
+    }
+
+    /// @notice The EigenPodManager does not compare the pod's balance against queued withdrawals.
+    function test_disablePod_ignoresPodBalance() public deployPodForStaker(defaultStaker) {
+        EigenPodMock(payable(address(defaultPod))).setWithdrawableRestakedExecutionLayerGwei(1e9);
+        EigenPodMock(payable(address(defaultPod))).setCurrentCheckpoint(64e9, 0);
+
+        eigenPodManager.disablePod();
+
+        assertTrue(defaultPod.restakingDisabled(), "pod should be disabled");
+    }
+
+    /// @notice Per-withdrawal checks (mixed, delay) live in `DelegationManager.clearQueuedWithdrawalsForDisabledPod`
+    /// (see `DelegationManagerUnitTests_clearQueuedWithdrawalsForDisabledPod`). The EigenPodManager does not
+    /// read queued withdrawals, so a mixed, still-slashable withdrawal in the mock does not block it.
+    function test_disablePod_doesNotCheckQueuedWithdrawals() public deployPodForStaker(defaultStaker) {
+        IStrategy[] memory strategies = new IStrategy[](2);
+        strategies[0] = beaconChainETHStrategy;
+        strategies[1] = IStrategy(address(0x1234));
+        uint[] memory scaledShares = new uint[](2);
+        scaledShares[0] = 1 ether;
+        scaledShares[1] = 1 ether;
+
+        IDelegationManagerTypes.Withdrawal[] memory withdrawals = new IDelegationManagerTypes.Withdrawal[](1);
+        uint[][] memory withdrawalShares = new uint[][](1);
+        withdrawalShares[0] = scaledShares;
+        withdrawals[0] = IDelegationManagerTypes.Withdrawal({
+            staker: defaultStaker,
+            delegatedTo: address(0),
+            withdrawer: defaultStaker,
+            nonce: 0,
+            startBlock: uint32(block.number),
+            strategies: strategies,
+            scaledShares: scaledShares
+        });
+        DelegationManagerMock(payable(address(delegationManagerMock))).setQueuedWithdrawals(defaultStaker, withdrawals, withdrawalShares);
+
+        eigenPodManager.disablePod();
+
+        assertTrue(defaultPod.restakingDisabled(), "pod should be disabled");
+        assertEq(
+            DelegationManagerMock(payable(address(delegationManagerMock))).lastClearedDisabledPodStaker(),
+            defaultStaker,
+            "clearing should be delegated to the DelegationManager"
+        );
+    }
+
+    function test_disablePod_emitsManagerEvent() public deployPodForStaker(defaultStaker) {
+        cheats.expectEmit(true, true, true, true, address(eigenPodManager));
+        emit PodRestakingDisabled(defaultStaker, defaultPod);
+
+        eigenPodManager.disablePod();
+    }
+}
+
 contract EigenPodManagerUnitTests_ShareUpdateTests is EigenPodManagerUnitTests {
     // Wrapper contract that exposes the internal `_calculateChangeInDelegatableShares` function
     EigenPodManagerWrapper public eigenPodManagerWrapper;
@@ -279,6 +399,14 @@ contract EigenPodManagerUnitTests_ShareUpdateTests is EigenPodManagerUnitTests {
 
         // Check storage update
         assertEq(eigenPodManager.podOwnerDepositShares(defaultStaker), int(shares), "Incorrect number of shares added");
+    }
+
+    function test_addShares_revert_restakingDisabled() public deployPodForStaker(defaultStaker) {
+        EigenPodMock(payable(address(defaultPod))).setRestakingDisabled(true);
+
+        cheats.prank(address(delegationManagerMock));
+        cheats.expectRevert(IEigenPodManagerErrors.RestakingDisabled.selector);
+        eigenPodManager.addShares(defaultStaker, beaconChainETHStrategy, 1);
     }
 
     function test_addShares_negativeInitial() public {

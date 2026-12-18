@@ -537,6 +537,21 @@ contract AllocationManagerUnitTests is EigenLayerUnitTestSetup, IAllocationManag
     function _defaultAllocEffectBlock() internal view returns (uint32) {
         return uint32(block.number + DEFAULT_OPERATOR_ALLOCATION_DELAY);
     }
+
+    /// -----------------------------------------------------------------------
+    /// Per-strategy pause helpers
+    /// -----------------------------------------------------------------------
+
+    /// @dev Sets the per-strategy pause flag of `strategy` to `flag` as the pauser (`address(this)`).
+    function _pauseStrategy(IStrategy strategy, uint8 flag) internal {
+        allocationManager.pause(strategy, flag);
+    }
+
+    /// @dev Sets the per-strategy pause flag of `strategy` to `flag` as the unpauser.
+    function _unpauseStrategy(IStrategy strategy, uint8 flag) internal {
+        cheats.prank(unpauser);
+        allocationManager.unpause(strategy, flag);
+    }
 }
 
 contract AllocationManagerUnitTests_Initialization_Setters is AllocationManagerUnitTests {
@@ -5299,5 +5314,1233 @@ contract AllocationManagerUnitTests_setAllocationDelay is AllocationManagerUnitT
         assertEq(info.delay, initialDelay, "delay should not change until effectBlock");
         assertEq(info.pendingDelay, newDelay, "pendingDelay should be updated");
         assertTrue(info.isSet, "isSet should still be true");
+    }
+}
+
+/// @title AllocationManagerUnitTests_pauseStrategy
+/// @notice Unit tests for the per-strategy `pause(IStrategy,uint8)`, `unpause(IStrategy,uint8)`
+///         and `paused(IStrategy,PauseAction)` overloads.
+contract AllocationManagerUnitTests_pauseStrategy is AllocationManagerUnitTests {
+    using ArrayLib for *;
+
+    uint8 internal constant FLAG_NONE = 0;
+    uint8 internal constant FLAG_ALLOCATION = 1;
+    uint8 internal constant FLAG_SLASHING = 2;
+    uint8 internal constant FLAG_ALL = 3;
+
+    /// @dev Storage slot of `_strategyPaused` (see `forge inspect AllocationManager storageLayout`).
+    uint internal constant STRATEGY_PAUSED_SLOT = 168;
+
+    function _rawFlag(IStrategy strategy) internal view returns (uint) {
+        return uint(cheats.load(address(allocationManager), keccak256(abi.encode(address(strategy), STRATEGY_PAUSED_SLOT))));
+    }
+
+    function _assertFlag(IStrategy strategy, uint8 flag) internal view {
+        assertEq(
+            allocationManager.paused(strategy, PauseAction.ALLOCATION), flag & FLAG_ALLOCATION != 0, "ALLOCATION paused status mismatch"
+        );
+        assertEq(allocationManager.paused(strategy, PauseAction.SLASHING), flag & FLAG_SLASHING != 0, "SLASHING paused status mismatch");
+        assertEq(_rawFlag(strategy), flag, "raw flag mismatch");
+    }
+
+    /// -----------------------------------------------------------------------
+    /// pause(IStrategy, uint8)
+    /// -----------------------------------------------------------------------
+
+    function testFuzz_Revert_pause_NotPauser(address caller, uint8 flag) public filterFuzzedAddressInputs(caller) {
+        cheats.assume(caller != pauser && caller != address(this));
+        cheats.prank(caller);
+        cheats.expectRevert(IPausable.OnlyPauser.selector);
+        allocationManager.pause(strategyMock, flag);
+    }
+
+    function test_Revert_pause_UnpauserIsNotPauser() public {
+        cheats.prank(unpauser);
+        cheats.expectRevert(IPausable.OnlyPauser.selector);
+        allocationManager.pause(strategyMock, FLAG_ALLOCATION);
+    }
+
+    function testFuzz_Revert_pause_FlagGreaterThanThree(uint8 flag) public {
+        flag = uint8(bound(flag, 4, type(uint8).max));
+        cheats.expectRevert(IPausable.InvalidNewPausedStatus.selector);
+        allocationManager.pause(strategyMock, flag);
+        _assertFlag(strategyMock, FLAG_NONE);
+    }
+
+    function testFuzz_Revert_pause_FlagGreaterThanThree_WhenAllPaused(uint8 flag) public {
+        flag = uint8(bound(flag, 4, type(uint8).max));
+        _pauseStrategy(strategyMock, FLAG_ALL);
+        // Even a superset of the current flag (e.g. 7, 0xff) is rejected.
+        cheats.expectRevert(IPausable.InvalidNewPausedStatus.selector);
+        allocationManager.pause(strategyMock, flag);
+        _assertFlag(strategyMock, FLAG_ALL);
+    }
+
+    function test_Revert_pause_CannotClearBits() public {
+        _pauseStrategy(strategyMock, FLAG_ALLOCATION);
+        cheats.expectRevert(IPausable.InvalidNewPausedStatus.selector);
+        allocationManager.pause(strategyMock, FLAG_SLASHING);
+
+        cheats.expectRevert(IPausable.InvalidNewPausedStatus.selector);
+        allocationManager.pause(strategyMock, FLAG_NONE);
+
+        _assertFlag(strategyMock, FLAG_ALLOCATION);
+    }
+
+    /// @notice Exhaustively checks every (current, new) combination with current in [0,3] and new in [0,7].
+    function test_pause_SetOnlySemantics_Exhaustive() public {
+        for (uint8 current = 0; current <= 3; ++current) {
+            for (uint8 next = 0; next <= 7; ++next) {
+                IStrategy strategy = IStrategy(address(uint160(0x1000 + uint(current) * 16 + next)));
+                _pauseStrategy(strategy, current);
+                _assertFlag(strategy, current);
+
+                bool valid = next <= 3 && (next & current) == current;
+                if (valid) {
+                    cheats.expectEmit(true, true, true, true, address(allocationManager));
+                    emit StrategyPauseStatusSet(address(this), strategy, next);
+                    allocationManager.pause(strategy, next);
+                    _assertFlag(strategy, next);
+                } else {
+                    cheats.expectRevert(IPausable.InvalidNewPausedStatus.selector);
+                    allocationManager.pause(strategy, next);
+                    _assertFlag(strategy, current);
+                }
+            }
+        }
+    }
+
+    function testFuzz_pause_SetOnlySemantics(uint8 current, uint8 next) public {
+        current = uint8(bound(current, 0, 3));
+        _pauseStrategy(strategyMock, current);
+
+        if (next <= 3 && (next & current) == current) {
+            cheats.expectEmit(true, true, true, true, address(allocationManager));
+            emit StrategyPauseStatusSet(address(this), strategyMock, next);
+            allocationManager.pause(strategyMock, next);
+            _assertFlag(strategyMock, next);
+        } else {
+            cheats.expectRevert(IPausable.InvalidNewPausedStatus.selector);
+            allocationManager.pause(strategyMock, next);
+            _assertFlag(strategyMock, current);
+        }
+    }
+
+    function testFuzz_pause_Idempotent(uint8 flag) public {
+        flag = uint8(bound(flag, 0, 3));
+        _pauseStrategy(strategyMock, flag);
+
+        cheats.expectEmit(true, true, true, true, address(allocationManager));
+        emit StrategyPauseStatusSet(address(this), strategyMock, flag);
+        allocationManager.pause(strategyMock, flag);
+
+        _assertFlag(strategyMock, flag);
+    }
+
+    function test_pause_EmitsEvent_FromSecondPauser() public {
+        cheats.expectEmit(true, true, true, true, address(allocationManager));
+        emit StrategyPauseStatusSet(pauser, strategyMock, FLAG_SLASHING);
+        cheats.prank(pauser);
+        allocationManager.pause(strategyMock, FLAG_SLASHING);
+        _assertFlag(strategyMock, FLAG_SLASHING);
+    }
+
+    function test_pause_Success_Incremental() public {
+        _pauseStrategy(strategyMock, FLAG_ALLOCATION);
+        _assertFlag(strategyMock, FLAG_ALLOCATION);
+        _pauseStrategy(strategyMock, FLAG_ALL);
+        _assertFlag(strategyMock, FLAG_ALL);
+    }
+
+    /// @notice A strategy need not be in any operator set (or even be a contract) to be paused.
+    function testFuzz_pause_AnyStrategyAddress(address strategy, uint8 flag) public {
+        flag = uint8(bound(flag, 0, 3));
+        _pauseStrategy(IStrategy(strategy), flag);
+        _assertFlag(IStrategy(strategy), flag);
+    }
+
+    function testFuzz_pause_IndependentPerStrategy(Randomness r) public rand(r) {
+        IStrategy a = IStrategy(r.Address());
+        IStrategy b = IStrategy(r.Address());
+        cheats.assume(a != b);
+        uint8 flagA = uint8(r.Uint256(0, 4));
+        uint8 flagB = uint8(r.Uint256(0, 4));
+
+        _pauseStrategy(a, flagA);
+        _assertFlag(a, flagA);
+        _assertFlag(b, FLAG_NONE);
+
+        _pauseStrategy(b, flagB);
+        _assertFlag(a, flagA);
+        _assertFlag(b, flagB);
+
+        _unpauseStrategy(a, FLAG_NONE);
+        _assertFlag(a, FLAG_NONE);
+        _assertFlag(b, flagB);
+    }
+
+    /// -----------------------------------------------------------------------
+    /// unpause(IStrategy, uint8)
+    /// -----------------------------------------------------------------------
+
+    function testFuzz_Revert_unpause_NotUnpauser(address caller, uint8 flag) public filterFuzzedAddressInputs(caller) {
+        cheats.assume(caller != unpauser);
+        _pauseStrategy(strategyMock, FLAG_ALL);
+        cheats.prank(caller);
+        cheats.expectRevert(IPausable.OnlyUnpauser.selector);
+        allocationManager.unpause(strategyMock, flag);
+    }
+
+    function test_Revert_unpause_PauserIsNotUnpauser() public {
+        _pauseStrategy(strategyMock, FLAG_ALL);
+        cheats.expectRevert(IPausable.OnlyUnpauser.selector);
+        allocationManager.unpause(strategyMock, FLAG_NONE);
+        cheats.prank(pauser);
+        cheats.expectRevert(IPausable.OnlyUnpauser.selector);
+        allocationManager.unpause(strategyMock, FLAG_NONE);
+    }
+
+    function test_Revert_unpause_CannotSetNewBits() public {
+        // Nothing paused: any non-zero flag tries to set a bit.
+        for (uint8 flag = 1; flag <= 3; ++flag) {
+            cheats.prank(unpauser);
+            cheats.expectRevert(IPausable.InvalidNewPausedStatus.selector);
+            allocationManager.unpause(strategyMock, flag);
+        }
+
+        _pauseStrategy(strategyMock, FLAG_ALLOCATION);
+        cheats.prank(unpauser);
+        cheats.expectRevert(IPausable.InvalidNewPausedStatus.selector);
+        allocationManager.unpause(strategyMock, FLAG_SLASHING);
+        cheats.prank(unpauser);
+        cheats.expectRevert(IPausable.InvalidNewPausedStatus.selector);
+        allocationManager.unpause(strategyMock, FLAG_ALL);
+
+        _assertFlag(strategyMock, FLAG_ALLOCATION);
+    }
+
+    function testFuzz_Revert_unpause_FlagGreaterThanThree(uint8 flag) public {
+        flag = uint8(bound(flag, 4, type(uint8).max));
+        _pauseStrategy(strategyMock, FLAG_ALL);
+        cheats.prank(unpauser);
+        cheats.expectRevert(IPausable.InvalidNewPausedStatus.selector);
+        allocationManager.unpause(strategyMock, flag);
+        _assertFlag(strategyMock, FLAG_ALL);
+    }
+
+    /// @notice Exhaustively checks every (current, new) combination with current in [0,3] and new in [0,7].
+    function test_unpause_ClearOnlySemantics_Exhaustive() public {
+        for (uint8 current = 0; current <= 3; ++current) {
+            for (uint8 next = 0; next <= 7; ++next) {
+                IStrategy strategy = IStrategy(address(uint160(0x2000 + uint(current) * 16 + next)));
+                _pauseStrategy(strategy, current);
+
+                bool valid = (next & ~current) == 0;
+                cheats.prank(unpauser);
+                if (valid) {
+                    cheats.expectEmit(true, true, true, true, address(allocationManager));
+                    emit StrategyPauseStatusSet(unpauser, strategy, next);
+                    allocationManager.unpause(strategy, next);
+                    _assertFlag(strategy, next);
+                } else {
+                    cheats.expectRevert(IPausable.InvalidNewPausedStatus.selector);
+                    allocationManager.unpause(strategy, next);
+                    _assertFlag(strategy, current);
+                }
+            }
+        }
+    }
+
+    function testFuzz_unpause_ClearOnlySemantics(uint8 current, uint8 next) public {
+        current = uint8(bound(current, 0, 3));
+        _pauseStrategy(strategyMock, current);
+
+        cheats.prank(unpauser);
+        if ((next & ~current) == 0) {
+            cheats.expectEmit(true, true, true, true, address(allocationManager));
+            emit StrategyPauseStatusSet(unpauser, strategyMock, next);
+            allocationManager.unpause(strategyMock, next);
+            _assertFlag(strategyMock, next);
+        } else {
+            cheats.expectRevert(IPausable.InvalidNewPausedStatus.selector);
+            allocationManager.unpause(strategyMock, next);
+            _assertFlag(strategyMock, current);
+        }
+    }
+
+    function testFuzz_unpause_Idempotent(uint8 flag) public {
+        flag = uint8(bound(flag, 0, 3));
+        _pauseStrategy(strategyMock, flag);
+
+        // Unpausing to the current value is a no-op that still emits.
+        cheats.expectEmit(true, true, true, true, address(allocationManager));
+        emit StrategyPauseStatusSet(unpauser, strategyMock, flag);
+        _unpauseStrategy(strategyMock, flag);
+        _assertFlag(strategyMock, flag);
+    }
+
+    function test_unpause_Success_Incremental() public {
+        _pauseStrategy(strategyMock, FLAG_ALL);
+
+        _unpauseStrategy(strategyMock, FLAG_SLASHING);
+        _assertFlag(strategyMock, FLAG_SLASHING);
+
+        _unpauseStrategy(strategyMock, FLAG_NONE);
+        _assertFlag(strategyMock, FLAG_NONE);
+
+        // Can be re-paused after a full unpause.
+        _pauseStrategy(strategyMock, FLAG_ALLOCATION);
+        _assertFlag(strategyMock, FLAG_ALLOCATION);
+    }
+
+    /// -----------------------------------------------------------------------
+    /// paused(IStrategy, PauseAction)
+    /// -----------------------------------------------------------------------
+
+    function test_paused_DefaultsToFalse() public view {
+        assertFalse(allocationManager.paused(strategyMock, PauseAction.ALLOCATION), "ALLOCATION should not be paused");
+        assertFalse(allocationManager.paused(strategyMock, PauseAction.SLASHING), "SLASHING should not be paused");
+    }
+
+    function test_paused_AllFlags() public {
+        for (uint8 flag = 0; flag <= 3; ++flag) {
+            IStrategy strategy = IStrategy(address(uint160(0x3000 + flag)));
+            _pauseStrategy(strategy, flag);
+            assertEq(allocationManager.paused(strategy, PauseAction.ALLOCATION), flag == 1 || flag == 3, "ALLOCATION mismatch");
+            assertEq(allocationManager.paused(strategy, PauseAction.SLASHING), flag == 2 || flag == 3, "SLASHING mismatch");
+        }
+    }
+
+    /// @notice The view is served by the AllocationManagerView via `_delegateView`; reading it directly
+    ///         from the view implementation against the proxy's storage must give the same answer.
+    function testFuzz_paused_ReadsSameSlotAsView(uint8 flag) public {
+        flag = uint8(bound(flag, 0, 3));
+        // Write the raw slot directly and read it back through the delegated view.
+        cheats.store(address(allocationManager), keccak256(abi.encode(address(strategyMock), STRATEGY_PAUSED_SLOT)), bytes32(uint(flag)));
+        assertEq(allocationManager.paused(strategyMock, PauseAction.ALLOCATION), flag & FLAG_ALLOCATION != 0, "ALLOCATION mismatch");
+        assertEq(allocationManager.paused(strategyMock, PauseAction.SLASHING), flag & FLAG_SLASHING != 0, "SLASHING mismatch");
+    }
+
+    /// @notice Per-strategy pause and the global pause bitmap are fully independent.
+    function test_paused_IndependentOfGlobalPause() public {
+        _pauseStrategy(strategyMock, FLAG_ALL);
+        assertEq(allocationManager.paused(), 0, "global paused bitmap changed");
+        assertFalse(allocationManager.paused(PAUSED_MODIFY_ALLOCATIONS), "global PAUSED_MODIFY_ALLOCATIONS set");
+        assertFalse(allocationManager.paused(PAUSED_OPERATOR_SLASHING), "global PAUSED_OPERATOR_SLASHING set");
+
+        _unpauseStrategy(strategyMock, FLAG_NONE);
+        allocationManager.pauseAll();
+        assertFalse(allocationManager.paused(strategyMock, PauseAction.ALLOCATION), "ALLOCATION paused by global pauseAll");
+        assertFalse(allocationManager.paused(strategyMock, PauseAction.SLASHING), "SLASHING paused by global pauseAll");
+
+        // Per-strategy pausing is not gated by the global pause.
+        _pauseStrategy(strategyMock, FLAG_ALL);
+        _assertFlag(strategyMock, FLAG_ALL);
+        _unpauseStrategy(strategyMock, FLAG_NONE);
+        _assertFlag(strategyMock, FLAG_NONE);
+    }
+
+    /// -----------------------------------------------------------------------
+    /// Storage
+    /// -----------------------------------------------------------------------
+
+    /// @notice Pausing must not alter any other state read through the public getters.
+    function test_pause_NoStorageCollision() public {
+        // Build up some state first.
+        cheats.prank(defaultOperator);
+        allocationManager.modifyAllocations(defaultOperator, _newAllocateParams(defaultOperatorSet, 5e17));
+        cheats.roll(block.number + DEFAULT_OPERATOR_ALLOCATION_DELAY);
+        cheats.prank(defaultAVS);
+        allocationManager.slashOperator(
+            defaultAVS,
+            SlashingParams({
+                operator: defaultOperator,
+                operatorSetId: defaultOperatorSet.id,
+                strategies: defaultStrategies,
+                wadsToSlash: uint(1e17).toArrayU256(),
+                description: "test"
+            })
+        );
+
+        Allocation memory allocBefore = allocationManager.getAllocation(defaultOperator, defaultOperatorSet, strategyMock);
+        uint64 encumberedBefore = allocationManager.getEncumberedMagnitude(defaultOperator, strategyMock);
+        uint64 maxBefore = allocationManager.getMaxMagnitude(defaultOperator, strategyMock);
+        uint64 allocatableBefore = allocationManager.getAllocatableMagnitude(defaultOperator, strategyMock);
+        uint slashCountBefore = allocationManager.getSlashCount(defaultOperatorSet);
+        (bool isSetBefore, uint32 delayBefore) = allocationManager.getAllocationDelay(defaultOperator);
+        address slasherBefore = allocationManager.getSlasher(defaultOperatorSet);
+        address recipientBefore = allocationManager.getRedistributionRecipient(defaultOperatorSet);
+        uint pausedBefore = allocationManager.paused();
+
+        _pauseStrategy(strategyMock, FLAG_ALL);
+        _pauseStrategy(IStrategy(address(0)), FLAG_ALL);
+        _pauseStrategy(eigenStrategy, FLAG_ALL);
+
+        Allocation memory allocAfter = allocationManager.getAllocation(defaultOperator, defaultOperatorSet, strategyMock);
+        assertEq(allocAfter.currentMagnitude, allocBefore.currentMagnitude, "currentMagnitude changed");
+        assertEq(allocAfter.pendingDiff, allocBefore.pendingDiff, "pendingDiff changed");
+        assertEq(allocAfter.effectBlock, allocBefore.effectBlock, "effectBlock changed");
+        assertEq(allocationManager.getEncumberedMagnitude(defaultOperator, strategyMock), encumberedBefore, "encumbered changed");
+        assertEq(allocationManager.getMaxMagnitude(defaultOperator, strategyMock), maxBefore, "max changed");
+        assertEq(allocationManager.getAllocatableMagnitude(defaultOperator, strategyMock), allocatableBefore, "allocatable changed");
+        assertEq(allocationManager.getSlashCount(defaultOperatorSet), slashCountBefore, "slash count changed");
+        (bool isSetAfter, uint32 delayAfter) = allocationManager.getAllocationDelay(defaultOperator);
+        assertEq(isSetAfter, isSetBefore, "delay isSet changed");
+        assertEq(delayAfter, delayBefore, "delay changed");
+        assertEq(allocationManager.getSlasher(defaultOperatorSet), slasherBefore, "slasher changed");
+        assertEq(allocationManager.getRedistributionRecipient(defaultOperatorSet), recipientBefore, "recipient changed");
+        assertEq(allocationManager.paused(), pausedBefore, "global paused changed");
+        assertTrue(allocationManager.isOperatorSet(defaultOperatorSet), "operator set disappeared");
+        assertTrue(allocationManager.isMemberOfOperatorSet(defaultOperator, defaultOperatorSet), "membership changed");
+        assertEq(allocationManager.getStrategiesInOperatorSet(defaultOperatorSet).length, 1, "strategies changed");
+
+        // Flag lives exactly at keccak(strategy, 168).
+        assertEq(_rawFlag(strategyMock), FLAG_ALL, "flag not at expected slot");
+        assertEq(_rawFlag(IStrategy(address(0))), FLAG_ALL, "zero-address flag not at expected slot");
+    }
+}
+
+/// @title AllocationManagerUnitTests_ModifyAllocations_StrategyPaused
+/// @notice Unit tests for `modifyAllocations` when a strategy's ALLOCATION/SLASHING action is paused.
+contract AllocationManagerUnitTests_ModifyAllocations_StrategyPaused is AllocationManagerUnitTests {
+    using ArrayLib for *;
+
+    uint8 internal constant FLAG_ALLOCATION = 1;
+    uint8 internal constant FLAG_SLASHING = 2;
+    uint8 internal constant FLAG_ALL = 3;
+
+    IStrategy internal stratA = IStrategy(address(0xA11));
+    IStrategy internal stratB = IStrategy(address(0xB22));
+    OperatorSet internal twoStratSet;
+
+    function setUp() public override {
+        super.setUp();
+        IStrategy[] memory strategies = new IStrategy[](2);
+        strategies[0] = stratA;
+        strategies[1] = stratB;
+        twoStratSet = _createOperatorSet(OperatorSet(defaultAVS, 1), strategies);
+        _registerForOperatorSet(defaultOperator, twoStratSet);
+        _grantDelegatedStake(defaultOperator, twoStratSet, DEFAULT_OPERATOR_SHARES);
+    }
+
+    function _allocate(OperatorSet memory operatorSet, IStrategy strategy, uint64 magnitude) internal {
+        cheats.prank(defaultOperator);
+        allocationManager.modifyAllocations(
+            defaultOperator,
+            AllocateParams({operatorSet: operatorSet, strategies: strategy.toArray(), newMagnitudes: magnitude.toArrayU64()}).toArray()
+        );
+    }
+
+    function _expectAllocateRevert(OperatorSet memory operatorSet, IStrategy strategy, uint64 magnitude, bytes4 err) internal {
+        AllocateParams[] memory params =
+            AllocateParams({operatorSet: operatorSet, strategies: strategy.toArray(), newMagnitudes: magnitude.toArrayU64()}).toArray();
+        cheats.prank(defaultOperator);
+        cheats.expectRevert(err);
+        allocationManager.modifyAllocations(defaultOperator, params);
+    }
+
+    /// -----------------------------------------------------------------------
+    /// Reverts
+    /// -----------------------------------------------------------------------
+
+    function test_Revert_StrategyAllocationsPaused_FromZero() public {
+        _pauseStrategy(strategyMock, FLAG_ALLOCATION);
+        _expectAllocateRevert(defaultOperatorSet, strategyMock, 1, StrategyAllocationsPaused.selector);
+    }
+
+    function test_Revert_StrategyAllocationsPaused_BothFlags() public {
+        _pauseStrategy(strategyMock, FLAG_ALL);
+        _expectAllocateRevert(defaultOperatorSet, strategyMock, 5e17, StrategyAllocationsPaused.selector);
+    }
+
+    function testFuzz_Revert_StrategyAllocationsPaused_IncreaseExisting(Randomness r) public rand(r) {
+        uint64 initial = r.Uint64(1, WAD - 1);
+        uint64 increased = r.Uint64(initial + 1, WAD + 1);
+
+        _allocate(defaultOperatorSet, strategyMock, initial);
+        cheats.roll(block.number + DEFAULT_OPERATOR_ALLOCATION_DELAY);
+
+        _pauseStrategy(strategyMock, FLAG_ALLOCATION);
+        _expectAllocateRevert(defaultOperatorSet, strategyMock, increased, StrategyAllocationsPaused.selector);
+
+        _checkAllocationStorage({
+            operator: defaultOperator,
+            operatorSet: defaultOperatorSet,
+            strategy: strategyMock,
+            expectedAllocation: Allocation({currentMagnitude: initial, pendingDiff: 0, effectBlock: 0}),
+            expectedMagnitudes: Magnitudes({encumbered: initial, max: WAD, allocatable: WAD - initial})
+        });
+    }
+
+    /// @notice The pause check runs before the InsufficientMagnitude check.
+    function test_Revert_StrategyAllocationsPaused_PrecedesInsufficientMagnitude() public {
+        _allocate(defaultOperatorSet, strategyMock, WAD);
+        OperatorSet memory otherSet = _createOperatorSet(OperatorSet(defaultAVS, 2), defaultStrategies);
+
+        _expectAllocateRevert(otherSet, strategyMock, 1, InsufficientMagnitude.selector);
+
+        _pauseStrategy(strategyMock, FLAG_ALLOCATION);
+        _expectAllocateRevert(otherSet, strategyMock, 1, StrategyAllocationsPaused.selector);
+    }
+
+    /// @notice Pre-existing checks (pending modification, same magnitude) still run before the pause check.
+    function test_Revert_ExistingChecksPrecedePause() public {
+        _allocate(defaultOperatorSet, strategyMock, 5e17);
+        _pauseStrategy(strategyMock, FLAG_ALLOCATION);
+
+        // Allocation still pending
+        _expectAllocateRevert(defaultOperatorSet, strategyMock, 6e17, ModificationAlreadyPending.selector);
+
+        cheats.roll(block.number + DEFAULT_OPERATOR_ALLOCATION_DELAY);
+        _expectAllocateRevert(defaultOperatorSet, strategyMock, 5e17, SameMagnitude.selector);
+    }
+
+    /// @notice Global PAUSED_MODIFY_ALLOCATIONS still takes precedence over the per-strategy pause.
+    function testFuzz_Revert_GlobalPauseTakesPrecedence(uint8 flag) public {
+        flag = uint8(bound(flag, 0, 3));
+        _pauseStrategy(strategyMock, flag);
+        allocationManager.pause(2**PAUSED_MODIFY_ALLOCATIONS);
+        _expectAllocateRevert(defaultOperatorSet, strategyMock, 5e17, IPausable.CurrentlyPaused.selector);
+    }
+
+    /// @notice A batched call that increases a paused strategy reverts atomically, including the
+    ///         allocations to unpaused strategies earlier in the batch.
+    function test_Revert_BatchContainingPausedStrategy_IsAtomic() public {
+        _pauseStrategy(stratB, FLAG_ALLOCATION);
+
+        uint64[] memory mags = new uint64[](2);
+        mags[0] = 5e17;
+        mags[1] = 5e17;
+        IStrategy[] memory strategies = new IStrategy[](2);
+        strategies[0] = stratA;
+        strategies[1] = stratB;
+
+        cheats.prank(defaultOperator);
+        cheats.expectRevert(StrategyAllocationsPaused.selector);
+        allocationManager.modifyAllocations(
+            defaultOperator, AllocateParams({operatorSet: twoStratSet, strategies: strategies, newMagnitudes: mags}).toArray()
+        );
+
+        assertEq(allocationManager.getEncumberedMagnitude(defaultOperator, stratA), 0, "stratA should not be allocated");
+        assertEq(allocationManager.getEncumberedMagnitude(defaultOperator, stratB), 0, "stratB should not be allocated");
+    }
+
+    /// -----------------------------------------------------------------------
+    /// Success
+    /// -----------------------------------------------------------------------
+
+    /// @notice Only bit 0 blocks allocation increases; SLASHING alone does not.
+    function testFuzz_modifyAllocations_OnlyAllocationBitBlocks(uint8 flag, uint64 magnitude) public {
+        flag = uint8(bound(flag, 0, 3));
+        magnitude = uint64(bound(magnitude, 1, WAD));
+        _pauseStrategy(strategyMock, flag);
+
+        if (flag & FLAG_ALLOCATION != 0) {
+            _expectAllocateRevert(defaultOperatorSet, strategyMock, magnitude, StrategyAllocationsPaused.selector);
+        } else {
+            _checkAllocationEvents(defaultOperator, defaultOperatorSet, strategyMock, magnitude, magnitude, _defaultAllocEffectBlock());
+            _allocate(defaultOperatorSet, strategyMock, magnitude);
+            assertEq(allocationManager.getEncumberedMagnitude(defaultOperator, strategyMock), magnitude, "encumbered mismatch");
+        }
+    }
+
+    function test_modifyAllocations_SlashingPausedDoesNotBlockAllocation() public {
+        _pauseStrategy(strategyMock, FLAG_SLASHING);
+        _allocate(defaultOperatorSet, strategyMock, WAD);
+        cheats.roll(block.number + DEFAULT_OPERATOR_ALLOCATION_DELAY);
+
+        _checkAllocationStorage({
+            operator: defaultOperator,
+            operatorSet: defaultOperatorSet,
+            strategy: strategyMock,
+            expectedAllocation: Allocation({currentMagnitude: WAD, pendingDiff: 0, effectBlock: 0}),
+            expectedMagnitudes: Magnitudes({encumbered: WAD, max: WAD, allocatable: 0})
+        });
+    }
+
+    /// @notice Slashable deallocations of a paused strategy are queued and complete normally.
+    function testFuzz_modifyAllocations_SlashableDeallocationWhilePaused(Randomness r) public rand(r) {
+        uint64 initial = r.Uint64(1, WAD + 1);
+        uint64 decreased = r.Uint64(0, initial);
+        uint8 flag = uint8(r.Uint256(1, 4));
+
+        _allocate(defaultOperatorSet, strategyMock, initial);
+        cheats.roll(block.number + DEFAULT_OPERATOR_ALLOCATION_DELAY);
+        _pauseStrategy(strategyMock, flag);
+
+        uint32 effectBlock = uint32(block.number + DEALLOCATION_DELAY + 1);
+        _checkDeallocationEvent(defaultOperator, defaultOperatorSet, strategyMock, decreased, effectBlock);
+        _allocate(defaultOperatorSet, strategyMock, decreased);
+
+        _checkAllocationStorage({
+            operator: defaultOperator,
+            operatorSet: defaultOperatorSet,
+            strategy: strategyMock,
+            expectedAllocation: Allocation({
+                currentMagnitude: initial,
+                pendingDiff: -int128(uint128(initial - decreased)),
+                effectBlock: effectBlock
+            }),
+            expectedMagnitudes: Magnitudes({encumbered: initial, max: WAD, allocatable: WAD - initial})
+        });
+
+        cheats.roll(effectBlock);
+        allocationManager.clearDeallocationQueue(defaultOperator, strategyMock.toArray(), _maxNumToClear());
+
+        _checkAllocationStorage({
+            operator: defaultOperator,
+            operatorSet: defaultOperatorSet,
+            strategy: strategyMock,
+            expectedAllocation: Allocation({currentMagnitude: decreased, pendingDiff: 0, effectBlock: 0}),
+            expectedMagnitudes: Magnitudes({encumbered: decreased, max: WAD, allocatable: WAD - decreased})
+        });
+    }
+
+    /// @notice Non-slashable deallocations (operator not registered) of a paused strategy are instant.
+    function testFuzz_modifyAllocations_NonSlashableDeallocationWhilePaused(Randomness r) public rand(r) {
+        uint64 initial = r.Uint64(1, WAD + 1);
+        uint64 decreased = r.Uint64(0, initial);
+
+        // Operator is not registered for this set, so allocations to it are never slashable.
+        OperatorSet memory unregisteredSet = _createOperatorSet(OperatorSet(defaultAVS, 3), defaultStrategies);
+        _allocate(unregisteredSet, strategyMock, initial);
+        cheats.roll(block.number + DEFAULT_OPERATOR_ALLOCATION_DELAY);
+
+        _pauseStrategy(strategyMock, FLAG_ALL);
+        _checkAllocationEvents(defaultOperator, unregisteredSet, strategyMock, decreased, decreased, uint32(block.number));
+        _allocate(unregisteredSet, strategyMock, decreased);
+
+        _checkAllocationStorage({
+            operator: defaultOperator,
+            operatorSet: unregisteredSet,
+            strategy: strategyMock,
+            expectedAllocation: Allocation({currentMagnitude: decreased, pendingDiff: 0, effectBlock: 0}),
+            expectedMagnitudes: Magnitudes({encumbered: decreased, max: WAD, allocatable: WAD - decreased})
+        });
+    }
+
+    /// @notice A full deallocation to 0 succeeds, after which re-allocating is blocked.
+    function test_modifyAllocations_DeallocateToZeroThenReallocateBlocked() public {
+        _allocate(defaultOperatorSet, strategyMock, WAD);
+        cheats.roll(block.number + DEFAULT_OPERATOR_ALLOCATION_DELAY);
+        _pauseStrategy(strategyMock, FLAG_ALLOCATION);
+
+        _allocate(defaultOperatorSet, strategyMock, 0);
+        cheats.roll(block.number + DEALLOCATION_DELAY + 1);
+
+        _expectAllocateRevert(defaultOperatorSet, strategyMock, 1, StrategyAllocationsPaused.selector);
+        assertEq(allocationManager.getEncumberedMagnitude(defaultOperator, strategyMock), 0, "deallocation was not freed");
+    }
+
+    /// @notice Pausing one strategy leaves the others in the same operator set allocatable.
+    function test_modifyAllocations_OtherStrategiesUnaffected() public {
+        _pauseStrategy(stratB, FLAG_ALLOCATION);
+
+        _allocate(twoStratSet, stratA, 5e17);
+        _expectAllocateRevert(twoStratSet, stratB, 5e17, StrategyAllocationsPaused.selector);
+
+        // The default set's strategy is also unaffected.
+        _allocate(defaultOperatorSet, strategyMock, 5e17);
+
+        assertEq(allocationManager.getEncumberedMagnitude(defaultOperator, stratA), 5e17, "stratA not allocated");
+        assertEq(allocationManager.getEncumberedMagnitude(defaultOperator, stratB), 0, "stratB allocated");
+        assertEq(allocationManager.getEncumberedMagnitude(defaultOperator, strategyMock), 5e17, "strategyMock not allocated");
+    }
+
+    /// @notice In a single call, decreasing a paused strategy while increasing an unpaused one works.
+    function test_modifyAllocations_MixedBatch_DecreasePausedIncreaseOther() public {
+        _allocate(twoStratSet, stratB, 5e17);
+        cheats.roll(block.number + DEFAULT_OPERATOR_ALLOCATION_DELAY);
+        _pauseStrategy(stratB, FLAG_ALLOCATION);
+
+        uint64[] memory mags = new uint64[](2);
+        mags[0] = 4e17; // increase stratA from 0
+        mags[1] = 1e17; // decrease stratB from 5e17
+        IStrategy[] memory strategies = new IStrategy[](2);
+        strategies[0] = stratA;
+        strategies[1] = stratB;
+        cheats.prank(defaultOperator);
+        allocationManager.modifyAllocations(
+            defaultOperator, AllocateParams({operatorSet: twoStratSet, strategies: strategies, newMagnitudes: mags}).toArray()
+        );
+
+        assertEq(allocationManager.getAllocation(defaultOperator, twoStratSet, stratA).pendingDiff, 4e17, "stratA pending increase");
+        assertEq(allocationManager.getAllocation(defaultOperator, twoStratSet, stratB).pendingDiff, -4e17, "stratB pending decrease");
+    }
+
+    function test_modifyAllocations_UnpauseRestoresAllocation() public {
+        _pauseStrategy(strategyMock, FLAG_ALL);
+        _expectAllocateRevert(defaultOperatorSet, strategyMock, 5e17, StrategyAllocationsPaused.selector);
+
+        // Clearing only SLASHING keeps allocations blocked.
+        _unpauseStrategy(strategyMock, FLAG_ALLOCATION);
+        _expectAllocateRevert(defaultOperatorSet, strategyMock, 5e17, StrategyAllocationsPaused.selector);
+
+        _unpauseStrategy(strategyMock, 0);
+        _checkAllocationEvents(defaultOperator, defaultOperatorSet, strategyMock, 5e17, 5e17, _defaultAllocEffectBlock());
+        _allocate(defaultOperatorSet, strategyMock, 5e17);
+    }
+
+    /// @notice An allocation increase queued before the pause still becomes active after the allocation delay.
+    ///         The pause only blocks *new* increases.
+    function test_modifyAllocations_PendingIncreaseCompletesAfterPause() public {
+        _allocate(defaultOperatorSet, strategyMock, 5e17);
+        _pauseStrategy(strategyMock, FLAG_ALLOCATION);
+        cheats.roll(block.number + DEFAULT_OPERATOR_ALLOCATION_DELAY);
+
+        _checkAllocationStorage({
+            operator: defaultOperator,
+            operatorSet: defaultOperatorSet,
+            strategy: strategyMock,
+            expectedAllocation: Allocation({currentMagnitude: 5e17, pendingDiff: 0, effectBlock: 0}),
+            expectedMagnitudes: Magnitudes({encumbered: 5e17, max: WAD, allocatable: 5e17})
+        });
+    }
+
+    /// @notice clearDeallocationQueue is unaffected by the per-strategy pause.
+    function test_clearDeallocationQueue_WorksWhilePaused() public {
+        _allocate(defaultOperatorSet, strategyMock, WAD);
+        cheats.roll(block.number + DEFAULT_OPERATOR_ALLOCATION_DELAY);
+        _allocate(defaultOperatorSet, strategyMock, 25e16);
+        _pauseStrategy(strategyMock, FLAG_ALL);
+
+        cheats.roll(block.number + DEALLOCATION_DELAY + 1);
+        _checkClearDeallocationQueueEvents(defaultOperator, strategyMock, 25e16);
+        allocationManager.clearDeallocationQueue(defaultOperator, strategyMock.toArray(), _maxNumToClear());
+        assertEq(allocationManager.getEncumberedMagnitude(defaultOperator, strategyMock), 25e16, "encumbered mismatch");
+    }
+}
+
+/// @title AllocationManagerUnitTests_SlashOperator_StrategyPaused
+/// @notice Unit tests for `slashOperator` when a strategy's SLASHING action is paused.
+contract AllocationManagerUnitTests_SlashOperator_StrategyPaused is AllocationManagerUnitTests {
+    using ArrayLib for *;
+    using SlashingLib for *;
+
+    uint8 internal constant FLAG_ALLOCATION = 1;
+    uint8 internal constant FLAG_SLASHING = 2;
+    uint8 internal constant FLAG_ALL = 3;
+
+    IStrategy internal stratA = IStrategy(address(0xA11));
+    IStrategy internal stratB = IStrategy(address(0xB22));
+    OperatorSet internal twoStratSet;
+
+    function setUp() public override {
+        super.setUp();
+        IStrategy[] memory strategies = new IStrategy[](2);
+        strategies[0] = stratA;
+        strategies[1] = stratB;
+        twoStratSet = _createOperatorSet(OperatorSet(defaultAVS, 1), strategies);
+        _registerForOperatorSet(defaultOperator, twoStratSet);
+        _grantDelegatedStake(defaultOperator, twoStratSet, DEFAULT_OPERATOR_SHARES);
+    }
+
+    function _allocateAndActivate(OperatorSet memory operatorSet, uint64 magnitude) internal {
+        cheats.prank(defaultOperator);
+        allocationManager.modifyAllocations(defaultOperator, _newAllocateParams(operatorSet, magnitude));
+        cheats.roll(block.number + DEFAULT_OPERATOR_ALLOCATION_DELAY);
+    }
+
+    function _slash(OperatorSet memory operatorSet, IStrategy[] memory strategies, uint[] memory wads)
+        internal
+        returns (uint slashId, uint[] memory shares)
+    {
+        cheats.prank(operatorSet.avs);
+        return allocationManager.slashOperator(
+            operatorSet.avs,
+            SlashingParams({
+                operator: defaultOperator,
+                operatorSetId: operatorSet.id,
+                strategies: strategies,
+                wadsToSlash: wads,
+                description: "test"
+            })
+        );
+    }
+
+    function _slashDefault(uint wad) internal returns (uint slashId, uint[] memory shares) {
+        return _slash(defaultOperatorSet, defaultStrategies, wad.toArrayU256());
+    }
+
+    function _expectNoDelegationSlash() internal {
+        cheats.expectCall(address(delegationManagerMock), abi.encodeWithSelector(IDelegationManager.slashOperatorShares.selector), 0);
+    }
+
+    /// -----------------------------------------------------------------------
+    /// Reverts
+    /// -----------------------------------------------------------------------
+
+    /// @notice The global PAUSED_OPERATOR_SLASHING still reverts, regardless of the per-strategy flag.
+    function testFuzz_Revert_GlobalSlashingPauseTakesPrecedence(uint8 flag) public {
+        flag = uint8(bound(flag, 0, 3));
+        _allocateAndActivate(defaultOperatorSet, WAD);
+        _pauseStrategy(strategyMock, flag);
+        allocationManager.pause(2**PAUSED_OPERATOR_SLASHING);
+
+        cheats.prank(defaultAVS);
+        cheats.expectRevert(IPausable.CurrentlyPaused.selector);
+        allocationManager.slashOperator(
+            defaultAVS,
+            SlashingParams({
+                operator: defaultOperator,
+                operatorSetId: defaultOperatorSet.id,
+                strategies: defaultStrategies,
+                wadsToSlash: uint(5e17).toArrayU256(),
+                description: "test"
+            })
+        );
+    }
+
+    function test_Revert_InvalidWadToSlash_StillCheckedForPausedStrategy() public {
+        _allocateAndActivate(defaultOperatorSet, WAD);
+        _pauseStrategy(strategyMock, FLAG_SLASHING);
+
+        cheats.prank(defaultAVS);
+        cheats.expectRevert(InvalidWadToSlash.selector);
+        allocationManager.slashOperator(
+            defaultAVS,
+            SlashingParams({
+                operator: defaultOperator,
+                operatorSetId: defaultOperatorSet.id,
+                strategies: defaultStrategies,
+                wadsToSlash: uint(0).toArrayU256(),
+                description: "test"
+            })
+        );
+
+        cheats.prank(defaultAVS);
+        cheats.expectRevert(InvalidWadToSlash.selector);
+        allocationManager.slashOperator(
+            defaultAVS,
+            SlashingParams({
+                operator: defaultOperator,
+                operatorSetId: defaultOperatorSet.id,
+                strategies: defaultStrategies,
+                wadsToSlash: uint(WAD + 1).toArrayU256(),
+                description: "test"
+            })
+        );
+    }
+
+    function test_Revert_StrategiesMustBeInAscendingOrder_StillCheckedForPausedStrategy() public {
+        _allocateAndActivate(twoStratSet, 5e17);
+        _pauseStrategy(stratA, FLAG_SLASHING);
+        _pauseStrategy(stratB, FLAG_SLASHING);
+
+        IStrategy[] memory strategies = new IStrategy[](2);
+        strategies[0] = stratB;
+        strategies[1] = stratA;
+
+        cheats.prank(defaultAVS);
+        cheats.expectRevert(StrategiesMustBeInAscendingOrder.selector);
+        allocationManager.slashOperator(
+            defaultAVS,
+            SlashingParams({
+                operator: defaultOperator,
+                operatorSetId: twoStratSet.id,
+                strategies: strategies,
+                wadsToSlash: uint(5e17).toArrayU256(2),
+                description: "test"
+            })
+        );
+    }
+
+    function test_Revert_StrategyNotInOperatorSet_StillCheckedForPausedStrategy() public {
+        _allocateAndActivate(defaultOperatorSet, WAD);
+        _pauseStrategy(stratA, FLAG_SLASHING);
+
+        cheats.prank(defaultAVS);
+        cheats.expectRevert(StrategyNotInOperatorSet.selector);
+        allocationManager.slashOperator(
+            defaultAVS,
+            SlashingParams({
+                operator: defaultOperator,
+                operatorSetId: defaultOperatorSet.id,
+                strategies: stratA.toArray(),
+                wadsToSlash: uint(5e17).toArrayU256(),
+                description: "test"
+            })
+        );
+    }
+
+    /// -----------------------------------------------------------------------
+    /// Skip behavior
+    /// -----------------------------------------------------------------------
+
+    /// @notice A SLASHING-paused strategy is skipped: event emitted, no state mutated, 0 returned,
+    ///         no DelegationManager slash, but the slashId still increments.
+    function testFuzz_slashOperator_SlashingPaused_SkipsStrategy(Randomness r) public rand(r) {
+        uint64 magnitude = r.Uint64(1, WAD + 1);
+        uint wad = r.Uint256(1, WAD + 1);
+        uint8 flag = r.Boolean() ? FLAG_SLASHING : FLAG_ALL;
+
+        _allocateAndActivate(defaultOperatorSet, magnitude);
+        _pauseStrategy(strategyMock, flag);
+
+        uint operatorSharesBefore = delegationManagerMock.operatorShares(defaultOperator, strategyMock);
+        uint slashCountBefore = allocationManager.getSlashCount(defaultOperatorSet);
+
+        cheats.expectEmit(true, true, true, true, address(allocationManager));
+        emit StrategySlashingSkipped(defaultOperator, defaultOperatorSet, strategyMock);
+        cheats.expectEmit(true, true, true, true, address(allocationManager));
+        emit OperatorSlashed(defaultOperator, defaultOperatorSet, defaultStrategies, uint(0).toArrayU256(), "test");
+        _expectNoDelegationSlash();
+
+        cheats.recordLogs();
+        (uint slashId, uint[] memory shares) = _slashDefault(wad);
+        Vm.Log[] memory logs = cheats.getRecordedLogs();
+
+        // Only StrategySlashingSkipped + OperatorSlashed
+        assertEq(logs.length, 2, "unexpected number of logs");
+        assertEq(logs[0].topics[0], StrategySlashingSkipped.selector, "first log should be StrategySlashingSkipped");
+        assertEq(logs[1].topics[0], OperatorSlashed.selector, "second log should be OperatorSlashed");
+
+        assertEq(slashId, slashCountBefore + 1, "slashId should still increment");
+        assertEq(allocationManager.getSlashCount(defaultOperatorSet), slashCountBefore + 1, "slash count should increment");
+        assertEq(shares.length, 1, "shares length");
+        assertEq(shares[0], 0, "shares should be 0 for skipped strategy");
+        assertEq(delegationManagerMock.operatorShares(defaultOperator, strategyMock), operatorSharesBefore, "operator shares slashed");
+
+        _checkAllocationStorage({
+            operator: defaultOperator,
+            operatorSet: defaultOperatorSet,
+            strategy: strategyMock,
+            expectedAllocation: Allocation({currentMagnitude: magnitude, pendingDiff: 0, effectBlock: 0}),
+            expectedMagnitudes: Magnitudes({encumbered: magnitude, max: WAD, allocatable: WAD - magnitude})
+        });
+        _checkSlashableStake(defaultOperatorSet, defaultOperator, defaultStrategies, DEFAULT_OPERATOR_SHARES.mulWad(magnitude));
+    }
+
+    /// @notice ALLOCATION-only pause does not skip slashing.
+    function test_slashOperator_AllocationPausedStillSlashes() public {
+        _allocateAndActivate(defaultOperatorSet, WAD);
+        _pauseStrategy(strategyMock, FLAG_ALLOCATION);
+
+        _checkSlashEvents({
+            operator: defaultOperator,
+            operatorSet: defaultOperatorSet,
+            strategy: strategyMock,
+            wadToSlash: uint(25e16),
+            description: "test",
+            currentMag: uint64(75e16),
+            maxMag: uint64(75e16),
+            encumberedMag: uint64(75e16)
+        });
+        (, uint[] memory shares) = _slashDefault(25e16);
+
+        assertEq(shares[0], SlashingLib.calcSlashedAmount(DEFAULT_OPERATOR_SHARES, WAD, 75e16), "shares slashed mismatch");
+        _checkAllocationStorage({
+            operator: defaultOperator,
+            operatorSet: defaultOperatorSet,
+            strategy: strategyMock,
+            expectedAllocation: Allocation({currentMagnitude: 75e16, pendingDiff: 0, effectBlock: 0}),
+            expectedMagnitudes: Magnitudes({encumbered: 75e16, max: 75e16, allocatable: 0})
+        });
+    }
+
+    struct MultiSlashCtx {
+        uint64 magnitude;
+        uint wad;
+        bool pauseA;
+        IStrategy paused;
+        IStrategy active;
+        uint pausedIdx;
+        uint activeIdx;
+        uint wadSlashed;
+        uint64 newCurrentMag;
+        uint64 newMaxMag;
+        uint64 newEncumberedMag;
+    }
+
+    function _expectMultiSlashEvents(MultiSlashCtx memory c, IStrategy[] memory strategies) internal {
+        uint[] memory expectedWadSlashed = new uint[](2);
+        expectedWadSlashed[c.activeIdx] = c.wadSlashed;
+
+        // Event ordering follows strategy order: the skipped event is emitted in stratA/stratB's slot.
+        if (c.pauseA) {
+            cheats.expectEmit(true, true, true, true, address(allocationManager));
+            emit StrategySlashingSkipped(defaultOperator, twoStratSet, stratA);
+        }
+        cheats.expectEmit(true, true, true, true, address(allocationManager));
+        emit EncumberedMagnitudeUpdated(defaultOperator, c.active, c.newEncumberedMag);
+        cheats.expectEmit(true, true, true, true, address(allocationManager));
+        emit AllocationUpdated(defaultOperator, twoStratSet, c.active, c.newCurrentMag, uint32(block.number));
+        cheats.expectEmit(true, true, true, true, address(allocationManager));
+        emit MaxMagnitudeUpdated(defaultOperator, c.active, c.newMaxMag);
+        if (!c.pauseA) {
+            cheats.expectEmit(true, true, true, true, address(allocationManager));
+            emit StrategySlashingSkipped(defaultOperator, twoStratSet, stratB);
+        }
+        cheats.expectEmit(true, true, true, true, address(allocationManager));
+        emit OperatorSlashed(defaultOperator, twoStratSet, strategies, expectedWadSlashed, "test");
+
+        // Exactly one DelegationManager slash, for the active strategy only.
+        cheats.expectCall(
+            address(delegationManagerMock),
+            abi.encodeCall(IDelegationManager.slashOperatorShares, (defaultOperator, twoStratSet, 1, c.active, WAD, c.newMaxMag)),
+            1
+        );
+        cheats.expectCall(
+            address(delegationManagerMock),
+            abi.encodeWithSelector(IDelegationManager.slashOperatorShares.selector, defaultOperator, twoStratSet, 1, c.paused),
+            0
+        );
+    }
+
+    /// @notice In a multi-strategy slash, only the paused strategy is skipped; the others are slashed.
+    function testFuzz_slashOperator_MultiStrategy_OnlyPausedSkipped(Randomness r) public rand(r) {
+        MultiSlashCtx memory c;
+        c.magnitude = r.Uint64(1, WAD + 1);
+        c.wad = r.Uint256(1, WAD + 1);
+        c.pauseA = r.Boolean();
+        c.paused = c.pauseA ? stratA : stratB;
+        c.active = c.pauseA ? stratB : stratA;
+        c.pausedIdx = c.pauseA ? 0 : 1;
+        c.activeIdx = c.pauseA ? 1 : 0;
+        (c.wadSlashed, c.newCurrentMag, c.newMaxMag, c.newEncumberedMag) =
+            _getExpectedSlashVals({wadToSlash: c.wad, magBeforeSlash: c.magnitude});
+
+        _allocateAndActivate(twoStratSet, c.magnitude);
+        _pauseStrategy(c.paused, FLAG_SLASHING);
+
+        IStrategy[] memory strategies = new IStrategy[](2);
+        strategies[0] = stratA;
+        strategies[1] = stratB;
+
+        _expectMultiSlashEvents(c, strategies);
+        (uint slashId, uint[] memory shares) = _slash(twoStratSet, strategies, c.wad.toArrayU256(2));
+
+        assertEq(slashId, 1, "slashId");
+        assertEq(shares[c.pausedIdx], 0, "paused strategy shares should be 0");
+        assertEq(
+            shares[c.activeIdx],
+            SlashingLib.calcSlashedAmount({operatorShares: DEFAULT_OPERATOR_SHARES, prevMaxMagnitude: WAD, newMaxMagnitude: c.newMaxMag}),
+            "active strategy shares mismatch"
+        );
+        assertEq(delegationManagerMock.operatorShares(defaultOperator, c.paused), DEFAULT_OPERATOR_SHARES, "paused shares changed");
+
+        _checkAllocationStorage({
+            operator: defaultOperator,
+            operatorSet: twoStratSet,
+            strategy: c.paused,
+            expectedAllocation: Allocation({currentMagnitude: c.magnitude, pendingDiff: 0, effectBlock: 0}),
+            expectedMagnitudes: Magnitudes({encumbered: c.magnitude, max: WAD, allocatable: WAD - c.magnitude})
+        });
+        _checkAllocationStorage({
+            operator: defaultOperator,
+            operatorSet: twoStratSet,
+            strategy: c.active,
+            expectedAllocation: Allocation({currentMagnitude: c.newCurrentMag, pendingDiff: 0, effectBlock: 0}),
+            expectedMagnitudes: Magnitudes({
+                encumbered: c.newEncumberedMag,
+                max: c.newMaxMag,
+                allocatable: c.newMaxMag - c.newEncumberedMag
+            })
+        });
+    }
+
+    /// @notice All strategies paused: nothing slashed, but the call succeeds and the slash count increments.
+    function test_slashOperator_AllStrategiesPaused() public {
+        _allocateAndActivate(twoStratSet, 5e17);
+        _pauseStrategy(stratA, FLAG_SLASHING);
+        _pauseStrategy(stratB, FLAG_ALL);
+
+        IStrategy[] memory strategies = new IStrategy[](2);
+        strategies[0] = stratA;
+        strategies[1] = stratB;
+
+        cheats.expectEmit(true, true, true, true, address(allocationManager));
+        emit StrategySlashingSkipped(defaultOperator, twoStratSet, stratA);
+        cheats.expectEmit(true, true, true, true, address(allocationManager));
+        emit StrategySlashingSkipped(defaultOperator, twoStratSet, stratB);
+        cheats.expectEmit(true, true, true, true, address(allocationManager));
+        emit OperatorSlashed(defaultOperator, twoStratSet, strategies, new uint[](2), "test");
+        _expectNoDelegationSlash();
+
+        (uint slashId, uint[] memory shares) = _slash(twoStratSet, strategies, WAD.toArrayU256(2));
+        assertEq(slashId, 1, "slashId");
+        assertEq(shares[0], 0, "shares[0]");
+        assertEq(shares[1], 0, "shares[1]");
+        assertEq(allocationManager.getMaxMagnitude(defaultOperator, stratA), WAD, "stratA max changed");
+        assertEq(allocationManager.getMaxMagnitude(defaultOperator, stratB), WAD, "stratB max changed");
+    }
+
+    /// @notice The zero-magnitude skip runs before the pause skip, so no StrategySlashingSkipped is emitted
+    ///         when there is nothing to slash.
+    function test_slashOperator_ZeroMagnitude_NoSkipEvent() public {
+        _pauseStrategy(strategyMock, FLAG_SLASHING);
+
+        cheats.expectEmit(true, true, true, true, address(allocationManager));
+        emit OperatorSlashed(defaultOperator, defaultOperatorSet, defaultStrategies, uint(0).toArrayU256(), "test");
+        cheats.recordLogs();
+        _slashDefault(5e17);
+        Vm.Log[] memory logs = cheats.getRecordedLogs();
+        assertEq(logs.length, 1, "only OperatorSlashed expected");
+    }
+
+    /// @notice A pending (not yet active) allocation to a paused strategy has currentMagnitude 0 and is
+    ///         therefore skipped without an event; it still becomes active later.
+    function test_slashOperator_PendingAllocation_NoSkipEvent() public {
+        cheats.prank(defaultOperator);
+        allocationManager.modifyAllocations(defaultOperator, _newAllocateParams(defaultOperatorSet, WAD));
+        _pauseStrategy(strategyMock, FLAG_SLASHING);
+
+        cheats.recordLogs();
+        _slashDefault(WAD);
+        Vm.Log[] memory logs = cheats.getRecordedLogs();
+        assertEq(logs.length, 1, "only OperatorSlashed expected");
+
+        cheats.roll(block.number + DEFAULT_OPERATOR_ALLOCATION_DELAY);
+        assertEq(allocationManager.getAllocation(defaultOperator, defaultOperatorSet, strategyMock).currentMagnitude, WAD, "allocation");
+    }
+
+    /// @notice An active allocation with a further pending increase is skipped and both remain intact.
+    function test_slashOperator_ActiveWithPendingIncrease_Skipped() public {
+        _allocateAndActivate(defaultOperatorSet, 5e17);
+        cheats.prank(defaultOperator);
+        allocationManager.modifyAllocations(defaultOperator, _newAllocateParams(defaultOperatorSet, 8e17));
+        uint32 effectBlock = _defaultAllocEffectBlock();
+        _pauseStrategy(strategyMock, FLAG_SLASHING);
+
+        cheats.expectEmit(true, true, true, true, address(allocationManager));
+        emit StrategySlashingSkipped(defaultOperator, defaultOperatorSet, strategyMock);
+        _slashDefault(WAD);
+
+        _checkAllocationStorage({
+            operator: defaultOperator,
+            operatorSet: defaultOperatorSet,
+            strategy: strategyMock,
+            expectedAllocation: Allocation({currentMagnitude: 5e17, pendingDiff: 3e17, effectBlock: effectBlock}),
+            expectedMagnitudes: Magnitudes({encumbered: 8e17, max: WAD, allocatable: 2e17})
+        });
+    }
+
+    /// @notice A pending deallocation of a paused strategy is not reduced by a slash.
+    function testFuzz_slashOperator_PendingDeallocationUntouched(Randomness r) public rand(r) {
+        uint64 decreased = r.Uint64(0, WAD);
+        uint wad = r.Uint256(1, WAD + 1);
+
+        _allocateAndActivate(defaultOperatorSet, WAD);
+        cheats.prank(defaultOperator);
+        allocationManager.modifyAllocations(defaultOperator, _newAllocateParams(defaultOperatorSet, decreased));
+        uint32 deallocEffectBlock = uint32(block.number + DEALLOCATION_DELAY + 1);
+        _pauseStrategy(strategyMock, FLAG_SLASHING);
+
+        cheats.expectEmit(true, true, true, true, address(allocationManager));
+        emit StrategySlashingSkipped(defaultOperator, defaultOperatorSet, strategyMock);
+        _expectNoDelegationSlash();
+        _slashDefault(wad);
+
+        _checkAllocationStorage({
+            operator: defaultOperator,
+            operatorSet: defaultOperatorSet,
+            strategy: strategyMock,
+            expectedAllocation: Allocation({
+                currentMagnitude: WAD,
+                pendingDiff: -int128(uint128(WAD - decreased)),
+                effectBlock: deallocEffectBlock
+            }),
+            expectedMagnitudes: Magnitudes({encumbered: WAD, max: WAD, allocatable: 0})
+        });
+
+        cheats.roll(deallocEffectBlock);
+        allocationManager.clearDeallocationQueue(defaultOperator, strategyMock.toArray(), _maxNumToClear());
+        _checkAllocationStorage({
+            operator: defaultOperator,
+            operatorSet: defaultOperatorSet,
+            strategy: strategyMock,
+            expectedAllocation: Allocation({currentMagnitude: decreased, pendingDiff: 0, effectBlock: 0}),
+            expectedMagnitudes: Magnitudes({encumbered: decreased, max: WAD, allocatable: WAD - decreased})
+        });
+    }
+
+    /// @notice Every skipped slash still consumes a slashId.
+    function test_slashOperator_SlashIdIncrementsOnEverySkippedSlash() public {
+        _allocateAndActivate(defaultOperatorSet, WAD);
+        _pauseStrategy(strategyMock, FLAG_SLASHING);
+
+        for (uint i = 1; i <= 3; ++i) {
+            (uint slashId,) = _slashDefault(5e17);
+            assertEq(slashId, i, "slashId mismatch");
+            assertEq(allocationManager.getSlashCount(defaultOperatorSet), i, "slash count mismatch");
+        }
+        // The other operator set's counter is unaffected.
+        assertEq(allocationManager.getSlashCount(twoStratSet), 0, "other set slash count changed");
+
+        // The next real slash uses the next id.
+        _unpauseStrategy(strategyMock, 0);
+        cheats.expectCall(
+            address(delegationManagerMock),
+            abi.encodeCall(IDelegationManager.slashOperatorShares, (defaultOperator, defaultOperatorSet, 4, strategyMock, WAD, 5e17))
+        );
+        (uint nextSlashId,) = _slashDefault(5e17);
+        assertEq(nextSlashId, 4, "next slashId mismatch");
+    }
+
+    /// @notice Unpausing restores slashing.
+    function test_slashOperator_UnpauseRestoresSlashing() public {
+        _allocateAndActivate(defaultOperatorSet, WAD);
+        _pauseStrategy(strategyMock, FLAG_ALL);
+        _slashDefault(5e17);
+        assertEq(allocationManager.getMaxMagnitude(defaultOperator, strategyMock), WAD, "slashed while paused");
+
+        // Clearing SLASHING (keeping ALLOCATION) restores slashing.
+        _unpauseStrategy(strategyMock, FLAG_ALLOCATION);
+
+        _checkSlashEvents({
+            operator: defaultOperator,
+            operatorSet: defaultOperatorSet,
+            strategy: strategyMock,
+            wadToSlash: uint(5e17),
+            description: "test",
+            currentMag: uint64(5e17),
+            maxMag: uint64(5e17),
+            encumberedMag: uint64(5e17)
+        });
+        (, uint[] memory shares) = _slashDefault(5e17);
+        assertEq(shares[0], DEFAULT_OPERATOR_SHARES / 2, "shares slashed mismatch");
+
+        _checkAllocationStorage({
+            operator: defaultOperator,
+            operatorSet: defaultOperatorSet,
+            strategy: strategyMock,
+            expectedAllocation: Allocation({currentMagnitude: 5e17, pendingDiff: 0, effectBlock: 0}),
+            expectedMagnitudes: Magnitudes({encumbered: 5e17, max: 5e17, allocatable: 0})
+        });
+    }
+
+    /// @notice A paused strategy shared across operator sets is skipped for every set, while another
+    ///         strategy in one of those sets is still slashed.
+    function test_slashOperator_PausedStrategyAcrossOperatorSets() public {
+        _allocateAndActivate(defaultOperatorSet, 5e17);
+        OperatorSet memory otherSet = _createOperatorSet(OperatorSet(defaultAVS, 2), defaultStrategies);
+        _registerForOperatorSet(defaultOperator, otherSet);
+        _allocateAndActivate(otherSet, 5e17);
+        _pauseStrategy(strategyMock, FLAG_SLASHING);
+
+        _slash(defaultOperatorSet, defaultStrategies, WAD.toArrayU256());
+        _slash(otherSet, defaultStrategies, WAD.toArrayU256());
+
+        assertEq(allocationManager.getMaxMagnitude(defaultOperator, strategyMock), WAD, "max magnitude changed");
+        assertEq(allocationManager.getEncumberedMagnitude(defaultOperator, strategyMock), WAD, "encumbered changed");
+        assertEq(allocationManager.getSlashCount(defaultOperatorSet), 1, "default set slash count");
+        assertEq(allocationManager.getSlashCount(otherSet), 1, "other set slash count");
+    }
+
+    /// @notice Skipping works for redistributing operator sets too: no shares are slashed.
+    function test_slashOperator_RedistributingSet_Skipped() public {
+        OperatorSet memory redistSet = _createRedistributingOperatorSet(OperatorSet(defaultAVS, 5), defaultStrategies, address(0xBEEF));
+        _registerForOperatorSet(defaultOperator, redistSet);
+        _allocateAndActivate(redistSet, WAD);
+        _pauseStrategy(strategyMock, FLAG_SLASHING);
+
+        cheats.expectEmit(true, true, true, true, address(allocationManager));
+        emit StrategySlashingSkipped(defaultOperator, redistSet, strategyMock);
+        _expectNoDelegationSlash();
+        (uint slashId, uint[] memory shares) = _slash(redistSet, defaultStrategies, WAD.toArrayU256());
+
+        assertEq(slashId, 1, "slashId");
+        assertEq(shares[0], 0, "shares");
+        assertEq(allocationManager.getAllocation(defaultOperator, redistSet, strategyMock).currentMagnitude, WAD, "magnitude changed");
     }
 }

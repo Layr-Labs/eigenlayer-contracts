@@ -32,6 +32,7 @@ Note that the number of _withdrawable shares_ a staker's _deposit shares_ repres
 The `EigenPodManager's` responsibilities can be broken down into the following concepts:
 * [Depositing Into EigenLayer](#depositing-into-eigenlayer)
 * [Withdrawal Processing](#withdrawal-processing)
+* [Retiring a Pod](#retiring-a-pod)
 * [Other Methods](#other-methods)
 
 ## Parameterization
@@ -287,6 +288,41 @@ Also note that, like `addShares`, if the original Pod Owner has a share deficit 
 * `staker` MUST NOT be `address(0)`
 * `shares` MUST NOT be negative when converted to an `int256`
 * See [`EigenPod.withdrawRestakedBeaconChainETH`](./EigenPod.md#withdrawrestakedbeaconchaineth)
+
+---
+
+## Retiring a Pod
+
+A Pod Owner can permanently remove their `EigenPod` from restaking:
+* [`disablePod`](#disablepod)
+
+#### `disablePod`
+
+```solidity
+function disablePod() external onlyWhenNotPaused(PAUSED_DISABLE_POD) nonReentrant;
+```
+
+Permanently retires the caller's `EigenPod`. This cannot be undone.
+
+Retirement is only permitted when the pod holds no deposit shares. The `EigenPodManager` does not read the staker's queued withdrawals: the per-withdrawal checks are enforced by the `DelegationManager` while it clears them (see [`DelegationManager.clearQueuedWithdrawalsForDisabledPod`](./DelegationManager.md#clearqueuedwithdrawalsfordisabledpod)). The pod's balance and checkpoint state are not checked, and an open checkpoint does not block retirement (it can never be completed afterwards). Safety relies on slashing being paused for the beacon chain ETH strategy in the `AllocationManager`, so the beacon chain ETH that retirement releases cannot be owed to an AVS.
+
+Pre-slashing-upgrade (legacy) queued withdrawals are not tracked per staker, so they are neither checked nor cleared. After retirement they can no longer be completed (as shares or as tokens); their ETH is recovered via [`EigenPod.withdrawDisabledPodETH`](./EigenPod.md#withdrawdisabledpodeth).
+
+After retirement the pod can no longer stake, verify withdrawal credentials, or checkpoint. The Pod Owner exits remaining validators via [`EigenPod.requestWithdrawal`](./EigenPod.md#requestwithdrawal) / [`requestConsolidation`](./EigenPod.md#requestconsolidation), and sweeps the pod's ETH via [`EigenPod.withdrawDisabledPodETH`](./EigenPod.md#withdrawdisabledpodeth).
+
+*Effects*:
+* Calls [`EigenPod.disableRestaking`](./EigenPod.md#disablerestaking)
+* Calls [`DelegationManager.clearQueuedWithdrawalsForDisabledPod`](./DelegationManager.md#clearqueuedwithdrawalsfordisabledpod), deleting the staker's queued beacon chain ETH withdrawals
+* Emits `PodRestakingDisabled`
+
+*Requirements*:
+* Caller MUST have an `EigenPod`
+* `podOwnerDepositShares[caller]` MUST be 0
+* Pause status MUST NOT be set: `PAUSED_DISABLE_POD`
+* Restaking MUST NOT already be disabled (enforced by `EigenPod.disableRestaking`)
+* For each queued withdrawal containing beacon chain ETH (enforced by `DelegationManager.clearQueuedWithdrawalsForDisabledPod`):
+    * It MUST NOT also contain another strategy (`MixedWithdrawalNotClearable`)
+    * It MUST no longer be slashable: `block.number > startBlock + minWithdrawalDelayBlocks` (`WithdrawalDelayNotElapsed`)
 
 ---
 

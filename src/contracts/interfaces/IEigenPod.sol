@@ -42,6 +42,10 @@ interface IEigenPodErrors {
 
     /// @dev Thrown when amount exceeds `restakedExecutionLayerGwei`.
     error InsufficientWithdrawableBalance();
+    /// @dev Thrown when attempting to call a function disabled after `disableRestaking`.
+    error RestakingDisabled();
+    /// @dev Thrown when attempting to sweep ETH before calling `disableRestaking`.
+    error RestakingNotDisabled();
 
     /// Validator Status
 
@@ -175,6 +179,12 @@ interface IEigenPodEvents is IEigenPodTypes {
 
     /// @notice Emitted when a partial withdrawal request is initiated
     event WithdrawalRequested(bytes32 indexed validatorPubkeyHash, uint64 withdrawalAmountGwei);
+
+    /// @notice Emitted when restaking is permanently disabled for a pod.
+    event RestakingPermanentlyDisabled();
+
+    /// @notice Emitted when ETH is withdrawn from a disabled pod.
+    event DisabledPodETHWithdrawn(address indexed recipient, uint256 amountWei);
 }
 
 /// @title The implementation contract used for restaking beacon chain ETH on EigenLayer
@@ -196,12 +206,25 @@ interface IEigenPod is IEigenPodErrors, IEigenPodEvents {
         bytes32 depositDataRoot
     ) external payable;
 
+    /// @notice Permanently disables restaking for this pod.
+    /// @dev Callable only by the EigenPodManager after staker-level checks pass.
+    /// @dev Afterwards `stake`, `verifyWithdrawalCredentials`, `startCheckpoint`, `verifyStaleBalance`,
+    /// `verifyCheckpointProofs` and `withdrawRestakedBeaconChainETH` revert with `RestakingDisabled`.
+    /// A checkpoint open at that point can never be completed.
+    function disableRestaking() external;
+
     /// @notice Transfers `amountWei` from this contract to the `recipient`. Only callable by the EigenPodManager as part
     /// of the DelegationManager's withdrawal flow.
     /// @dev `amountWei` is not required to be a whole Gwei amount. Amounts less than a Gwei multiple may be unrecoverable due to Gwei conversion.
     function withdrawRestakedBeaconChainETH(
         address recipient,
         uint256 amount
+    ) external;
+
+    /// @notice Withdraws all ETH held by a disabled pod.
+    /// @dev Callable only by the pod owner once `restakingDisabled` is true.
+    function withdrawDisabledPodETH(
+        address recipient
     ) external;
 
     /// @dev Create a checkpoint used to prove this pod's active validator set. Checkpoints are completed
@@ -212,6 +235,7 @@ interface IEigenPod is IEigenPodErrors, IEigenPodEvents {
     /// - any ETH in the pod not already awarded shares
     /// @dev A checkpoint cannot be created if the pod already has an outstanding checkpoint. If
     /// this is the case, the pod owner MUST complete the existing checkpoint before starting a new one.
+    /// @dev Reverts if restaking is disabled; a checkpoint left open when the pod was disabled can never be completed.
     /// @param revertIfNoBalance Forces a revert if the pod ETH balance is 0. This allows the pod owner
     /// to prevent accidentally starting a checkpoint that will not increase their shares
     function startCheckpoint(
@@ -223,7 +247,8 @@ interface IEigenPod is IEigenPodErrors, IEigenPodEvents {
     /// For each validator proven, the current checkpoint's `proofsRemaining` decreases.
     /// @dev If the checkpoint's `proofsRemaining` reaches 0, the checkpoint is finalized.
     /// (see `_updateCheckpoint` for more details)
-    /// @dev This method can only be called when there is a currently-active checkpoint.
+    /// @dev This method can only be called when there is a currently-active checkpoint, and reverts
+    /// if restaking is disabled.
     /// @param balanceContainerProof proves the beacon's current balance container root against a checkpoint's `beaconBlockRoot`
     /// @param proofs Proofs for one or more validator current balances against the `balanceContainerRoot`
     function verifyCheckpointProofs(
@@ -279,6 +304,7 @@ interface IEigenPod is IEigenPodErrors, IEigenPodEvents {
     /// - Validator's last checkpoint is older than `beaconTimestamp`
     /// - Validator MUST be in `ACTIVE` status in the pod
     /// - Validator MUST be slashed on the beacon chain
+    /// @dev Reverts if restaking is disabled, since it starts a checkpoint.
     function verifyStaleBalance(
         uint64 beaconTimestamp,
         BeaconChainProofs.StateRootProof calldata stateRootProof,
@@ -289,15 +315,17 @@ interface IEigenPod is IEigenPodErrors, IEigenPodEvents {
     /// consolidate their validators on the beacon chain.
     /// @param requests An array of requests consisting of the source and target pubkeys
     /// of the validators to be consolidated
-    /// @dev The target validator MUST have ACTIVE (proven) withdrawal credentials pointed at
-    /// the pod. This prevents cross-pod consolidations.
+    /// @dev If the pod is not disabled, the target validator MUST have ACTIVE (proven) withdrawal
+    /// credentials pointed at the pod. This prevents cross-pod consolidations.
+    /// @dev If the pod is disabled, the owner can also consolidate out to any other validator. Only the
+    /// pod owner may do so, since such a consolidation can move value out of the pod to any external
+    /// validator; a proof submitter reverts with `OnlyEigenPodOwner` unless the target is ACTIVE.
     /// @dev The consolidation request predeploy requires a fee is sent with each request;
     /// this is pulled from msg.value. After submitting all requests, any remaining fee is
     /// refunded to the caller by calling its fallback function.
     /// @dev This contract exposes `getConsolidationRequestFee` to query the current fee for
     /// a single request. If submitting multiple requests in a single block, the total fee
     /// is equal to (fee * requests.length). This fee is updated at the end of each block.
-    ///
     /// (See https://eips.ethereum.org/EIPS/eip-7251#fee-calculation for details)
     ///
     /// @dev Note on beacon chain behavior:
@@ -416,6 +444,9 @@ interface IEigenPod is IEigenPodErrors, IEigenPodEvents {
 
     /// @notice The owner of this EigenPod
     function podOwner() external view returns (address);
+
+    /// @notice Returns true if restaking has been permanently disabled on this pod.
+    function restakingDisabled() external view returns (bool);
 
     /// @notice Returns the validatorInfo struct for the provided pubkeyHash
     function validatorPubkeyHashToInfo(

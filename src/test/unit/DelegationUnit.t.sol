@@ -7869,3 +7869,194 @@ contract DelegationManagerUnitTests_getQueuedWithdrawal is DelegationManagerUnit
         assertEq(shares.length, 0, "sanity check");
     }
 }
+
+contract DelegationManagerUnitTests_clearQueuedWithdrawalsForDisabledPod is DelegationManagerUnitTests {
+    using ArrayLib for *;
+
+    function test_clearQueuedWithdrawalsForDisabledPod_revert_notEigenPodManager() public {
+        cheats.expectRevert(IDelegationManagerErrors.OnlyEigenPodManager.selector);
+        delegationManager.clearQueuedWithdrawalsForDisabledPod(defaultStaker);
+    }
+
+    function test_clearQueuedWithdrawalsForDisabledPod_clearsBeaconOnlyWithdrawal() public {
+        uint depositAmount = 32 ether;
+        _depositIntoStrategies(defaultStaker, beaconChainETHStrategy.toArray(), depositAmount.toArrayU256());
+
+        (QueuedWithdrawalParams[] memory queuedWithdrawalParams,, bytes32 withdrawalRoot) = _setUpQueueWithdrawalsSingleStrat({
+            staker: defaultStaker,
+            strategy: beaconChainETHStrategy,
+            depositSharesToWithdraw: depositAmount
+        });
+
+        cheats.prank(defaultStaker);
+        delegationManager.queueWithdrawals(queuedWithdrawalParams);
+        assertTrue(delegationManager.pendingWithdrawals(withdrawalRoot), "withdrawal should be pending before cleanup");
+
+        cheats.roll(block.number + MIN_WITHDRAWAL_DELAY_BLOCKS + 1);
+        cheats.expectEmit(true, true, true, true, address(delegationManager));
+        emit QueuedWithdrawalClearedForDisabledPod(withdrawalRoot);
+        cheats.prank(address(eigenPodManagerMock));
+        delegationManager.clearQueuedWithdrawalsForDisabledPod(defaultStaker);
+
+        assertFalse(delegationManager.pendingWithdrawals(withdrawalRoot), "beacon withdrawal should be cleared");
+        assertEq(delegationManager.getQueuedWithdrawalRoots(defaultStaker).length, 0, "staker root should be removed");
+    }
+
+    /// @dev Queues a beacon-only withdrawal of `shares` for the default staker and returns its root.
+    function _queueBeaconWithdrawal(uint shares) internal returns (bytes32 withdrawalRoot) {
+        (QueuedWithdrawalParams[] memory params,, bytes32 root) =
+            _setUpQueueWithdrawalsSingleStrat({staker: defaultStaker, strategy: beaconChainETHStrategy, depositSharesToWithdraw: shares});
+        cheats.prank(defaultStaker);
+        delegationManager.queueWithdrawals(params);
+        return root;
+    }
+
+    /// @notice The withdrawal is slashable through block `startBlock + MIN_WITHDRAWAL_DELAY_BLOCKS` inclusive,
+    /// so clearing reverts at that block and succeeds one block later.
+    function test_clearQueuedWithdrawalsForDisabledPod_delayBoundary() public {
+        _depositIntoStrategies(defaultStaker, beaconChainETHStrategy.toArray(), uint(32 ether).toArrayU256());
+        uint32 startBlock = uint32(block.number);
+        bytes32 withdrawalRoot = _queueBeaconWithdrawal(32 ether);
+
+        cheats.roll(startBlock + MIN_WITHDRAWAL_DELAY_BLOCKS);
+        cheats.expectRevert(IDelegationManagerErrors.WithdrawalDelayNotElapsed.selector);
+        cheats.prank(address(eigenPodManagerMock));
+        delegationManager.clearQueuedWithdrawalsForDisabledPod(defaultStaker);
+        assertTrue(delegationManager.pendingWithdrawals(withdrawalRoot), "withdrawal should remain pending at the boundary");
+
+        cheats.roll(startBlock + MIN_WITHDRAWAL_DELAY_BLOCKS + 1);
+        cheats.prank(address(eigenPodManagerMock));
+        delegationManager.clearQueuedWithdrawalsForDisabledPod(defaultStaker);
+        assertFalse(delegationManager.pendingWithdrawals(withdrawalRoot), "withdrawal should be cleared one block later");
+    }
+
+    function test_clearQueuedWithdrawalsForDisabledPod_revert_delayNotElapsed() public {
+        _depositIntoStrategies(defaultStaker, beaconChainETHStrategy.toArray(), uint(32 ether).toArrayU256());
+        bytes32 withdrawalRoot = _queueBeaconWithdrawal(32 ether);
+
+        cheats.expectRevert(IDelegationManagerErrors.WithdrawalDelayNotElapsed.selector);
+        cheats.prank(address(eigenPodManagerMock));
+        delegationManager.clearQueuedWithdrawalsForDisabledPod(defaultStaker);
+        assertTrue(delegationManager.pendingWithdrawals(withdrawalRoot), "withdrawal should remain pending");
+    }
+
+    /// @notice One still-slashable beacon withdrawal reverts the whole call, including already-elapsed ones.
+    function test_clearQueuedWithdrawalsForDisabledPod_revert_oneOfManyDelayNotElapsed() public {
+        _depositIntoStrategies(defaultStaker, beaconChainETHStrategy.toArray(), uint(64 ether).toArrayU256());
+        bytes32 elapsedRoot = _queueBeaconWithdrawal(32 ether);
+        cheats.roll(block.number + MIN_WITHDRAWAL_DELAY_BLOCKS + 1);
+        bytes32 freshRoot = _queueBeaconWithdrawal(32 ether);
+
+        cheats.expectRevert(IDelegationManagerErrors.WithdrawalDelayNotElapsed.selector);
+        cheats.prank(address(eigenPodManagerMock));
+        delegationManager.clearQueuedWithdrawalsForDisabledPod(defaultStaker);
+        assertTrue(delegationManager.pendingWithdrawals(elapsedRoot), "elapsed withdrawal should remain pending");
+        assertTrue(delegationManager.pendingWithdrawals(freshRoot), "fresh withdrawal should remain pending");
+    }
+
+    function test_clearQueuedWithdrawalsForDisabledPod_clearsMultipleBeaconOnlyWithdrawals() public {
+        uint numWithdrawals = 5;
+        _depositIntoStrategies(defaultStaker, beaconChainETHStrategy.toArray(), uint(numWithdrawals * 1 ether).toArrayU256());
+        bytes32[] memory roots = new bytes32[](numWithdrawals);
+        for (uint i; i < numWithdrawals; ++i) {
+            roots[i] = _queueBeaconWithdrawal(1 ether);
+        }
+        cheats.roll(block.number + MIN_WITHDRAWAL_DELAY_BLOCKS + 1);
+
+        for (uint i; i < numWithdrawals; ++i) {
+            cheats.expectEmit(true, true, true, true, address(delegationManager));
+            emit QueuedWithdrawalClearedForDisabledPod(roots[i]);
+        }
+        cheats.prank(address(eigenPodManagerMock));
+        delegationManager.clearQueuedWithdrawalsForDisabledPod(defaultStaker);
+
+        for (uint i; i < numWithdrawals; ++i) {
+            assertFalse(delegationManager.pendingWithdrawals(roots[i]), "beacon withdrawal should be cleared");
+            (Withdrawal memory withdrawal,) = delegationManager.getQueuedWithdrawal(roots[i]);
+            assertEq(withdrawal.staker, address(0), "withdrawal struct should be deleted");
+        }
+        assertEq(delegationManager.getQueuedWithdrawalRoots(defaultStaker).length, 0, "staker roots should be removed");
+    }
+
+    /// @notice Beacon-only withdrawals are cleared while pure non-beacon withdrawals in the same queue are kept,
+    /// even when the non-beacon withdrawal is still inside its delay.
+    function test_clearQueuedWithdrawalsForDisabledPod_mixedQueue_clearsOnlyBeacon() public {
+        IStrategy[] memory strategies = new IStrategy[](2);
+        strategies[0] = strategyMock;
+        strategies[1] = beaconChainETHStrategy;
+        uint[] memory depositAmounts = new uint[](2);
+        depositAmounts[0] = 1 ether;
+        depositAmounts[1] = 32 ether;
+        _depositIntoStrategies(defaultStaker, strategies, depositAmounts);
+
+        bytes32 beaconRoot = _queueBeaconWithdrawal(32 ether);
+        cheats.roll(block.number + MIN_WITHDRAWAL_DELAY_BLOCKS + 1);
+        (QueuedWithdrawalParams[] memory params,, bytes32 lstRoot) =
+            _setUpQueueWithdrawalsSingleStrat({staker: defaultStaker, strategy: strategyMock, depositSharesToWithdraw: 1 ether});
+        cheats.prank(defaultStaker);
+        delegationManager.queueWithdrawals(params);
+
+        cheats.prank(address(eigenPodManagerMock));
+        delegationManager.clearQueuedWithdrawalsForDisabledPod(defaultStaker);
+
+        assertFalse(delegationManager.pendingWithdrawals(beaconRoot), "beacon withdrawal should be cleared");
+        assertTrue(delegationManager.pendingWithdrawals(lstRoot), "non-beacon withdrawal should remain pending");
+        bytes32[] memory remaining = delegationManager.getQueuedWithdrawalRoots(defaultStaker);
+        assertEq(remaining.length, 1, "only the non-beacon root should remain");
+        assertEq(remaining[0], lstRoot, "remaining root should be the non-beacon withdrawal");
+    }
+
+    /// @notice Pre-slashing-upgrade (legacy) withdrawals are only in `pendingWithdrawals`, not in the staker's
+    /// tracked roots, so clearing neither checks nor removes them.
+    function test_clearQueuedWithdrawalsForDisabledPod_ignoresLegacyWithdrawal() public {
+        bytes32 legacyRoot = keccak256("legacy beacon withdrawal");
+        // `pendingWithdrawals` is at storage slot 158 of the DelegationManager.
+        cheats.store(address(delegationManager), keccak256(abi.encode(legacyRoot, uint(158))), bytes32(uint(1)));
+        assertTrue(delegationManager.pendingWithdrawals(legacyRoot), "legacy withdrawal should be pending");
+
+        cheats.prank(address(eigenPodManagerMock));
+        delegationManager.clearQueuedWithdrawalsForDisabledPod(defaultStaker);
+
+        assertTrue(delegationManager.pendingWithdrawals(legacyRoot), "legacy withdrawal should not be cleared");
+    }
+
+    function test_clearQueuedWithdrawalsForDisabledPod_leavesPureNonBeaconWithdrawal() public {
+        uint depositAmount = 1 ether;
+        _depositIntoStrategies(defaultStaker, strategyMock.toArray(), depositAmount.toArrayU256());
+
+        (QueuedWithdrawalParams[] memory queuedWithdrawalParams,, bytes32 withdrawalRoot) =
+            _setUpQueueWithdrawalsSingleStrat({staker: defaultStaker, strategy: strategyMock, depositSharesToWithdraw: depositAmount});
+
+        cheats.prank(defaultStaker);
+        delegationManager.queueWithdrawals(queuedWithdrawalParams);
+
+        cheats.prank(address(eigenPodManagerMock));
+        delegationManager.clearQueuedWithdrawalsForDisabledPod(defaultStaker);
+
+        assertTrue(delegationManager.pendingWithdrawals(withdrawalRoot), "non-beacon withdrawal should remain pending");
+        assertEq(delegationManager.getQueuedWithdrawalRoots(defaultStaker).length, 1, "non-beacon root should remain");
+    }
+
+    function test_clearQueuedWithdrawalsForDisabledPod_revert_mixedWithdrawal() public {
+        uint[] memory depositAmounts = new uint[](2);
+        depositAmounts[0] = 1 ether;
+        depositAmounts[1] = 32 ether;
+
+        IStrategy[] memory strategies = new IStrategy[](2);
+        strategies[0] = strategyMock;
+        strategies[1] = beaconChainETHStrategy;
+        _depositIntoStrategies(defaultStaker, strategies, depositAmounts);
+
+        (QueuedWithdrawalParams[] memory queuedWithdrawalParams,, bytes32 withdrawalRoot) =
+            _setUpQueueWithdrawals({staker: defaultStaker, strategies: strategies, depositWithdrawalAmounts: depositAmounts});
+
+        cheats.prank(defaultStaker);
+        delegationManager.queueWithdrawals(queuedWithdrawalParams);
+
+        cheats.expectRevert(IDelegationManagerErrors.MixedWithdrawalNotClearable.selector);
+        cheats.prank(address(eigenPodManagerMock));
+        delegationManager.clearQueuedWithdrawalsForDisabledPod(defaultStaker);
+
+        assertTrue(delegationManager.pendingWithdrawals(withdrawalRoot), "mixed withdrawal should remain pending");
+    }
+}

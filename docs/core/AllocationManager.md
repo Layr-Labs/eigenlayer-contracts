@@ -45,6 +45,7 @@ The `AllocationManager's` responsibilities are broken down into the following co
 * [Operator Sets](#operator-sets)
 * [Allocations and Slashing](#allocations-and-slashing)
 * [Config](#config)
+* [Per-Strategy Pausing](#per-strategy-pausing)
 
 ## Contract Architecture
 
@@ -798,6 +799,7 @@ Another point of consideration are race conditions involving a slashing event an
     * Operator MUST NOT have pending, non-completable modifications for any given strategy
     * New magnitudes MUST NOT match existing ones
     * New encumbered magnitude MUST NOT exceed the operator's max magnitude for the given strategy
+    * If the magnitude increases, allocations MUST NOT be paused for the strategy (see [Per-Strategy Pausing](#per-strategy-pausing)). Decreases are always allowed.
 
 *Note: For operators who have negative shares in the `EigenPodManager` (from a pre slashing upgrade state), we recommend not allocating until shares become nonzero.*
 
@@ -937,6 +939,7 @@ Once slashing is processed for a strategy, [slashed stake is burned or redistrib
         * Removes `strategy` from the `allocatedStrategies[operator][operatorSetKey]` list
         * If this list now has a length of 0, remove `operatorSetKey` from `allocatedSets[operator]`
     * Calls [`DelegationManager.slashOperatorShares`](./DelegationManager.md#slashoperatorshares)
+    * If slashing is paused for the strategy (see [Per-Strategy Pausing](#per-strategy-pausing)), none of the above happens for it: emits `StrategySlashingSkipped` instead, and its entries in `wadSlashed` and the returned shares are 0. The other strategies in the same call are still slashed.
 * Emit an `OperatorSlashed` event
 * Increments the `slashId` for the operatorSet
 * Returns `slashId` and the number of shares slashed for each strategy
@@ -1136,3 +1139,89 @@ Only 1 slasher can be slash an operatorSet on behalf of an AVS; however, multipl
     * If the operatorSet does not exist, do not migrate (no revert)
     * If the slasher is already set, do not migrate (no revert)
     * The slasher address MUST NOT be the zero address
+
+---
+
+## Per-Strategy Pausing
+
+In addition to the contract-wide pause flags inherited from `Pausable`, the `AllocationManager` can pause allocations and slashing **for a single strategy**. The flag uses the same bit meaning as the contract-wide flags:
+
+```solidity
+enum PauseAction {
+    ALLOCATION, // bit 0
+    SLASHING    // bit 1
+}
+```
+
+| Flag | Effect for the strategy |
+|---|---|
+| `1` | New allocation increases revert with `StrategyAllocationsPaused`. Deallocations still work. An increase queued **before** the pause still takes effect after the operator's allocation delay. |
+| `2` | `slashOperator` skips the strategy: nothing is slashed, burned or redistributed for it, and a later unpause does not re-apply the skipped slash. `StrategySlashingSkipped` is emitted only when the operator had a current allocation in the strategy; with nothing allocated the strategy is skipped silently, as before. |
+| `3` | Both. |
+
+The contract-wide flags still apply on top: if `PAUSED_MODIFY_ALLOCATIONS` or `PAUSED_OPERATOR_SLASHING` is set, the corresponding functions revert for every strategy.
+
+The functions intentionally reuse the `Pausable` names as overloads (`pause`, `unpause`, `paused`), with strategy-scoped signatures.
+
+**Slashable-stake views are not affected.** `getAllocatedStake` and `getMinimumSlashableStake` keep reporting a slashing-paused strategy's allocations as slashable. Consumers that weight operators by slashable stake should check `paused(strategy, PauseAction.SLASHING)` themselves.
+
+#### `pause`
+
+```solidity
+/**
+ * @notice Pauses actions for a single strategy. Callable only by a pauser.
+ * @param strategy The strategy to pause actions for.
+ * @param flag The new pause flag. Bit 0 pauses allocations, bit 1 pauses slashing (see `PauseAction`).
+ * @dev Mirrors `Pausable.pause`: `flag` must keep every bit already set, and may not exceed 3.
+ */
+function pause(
+    IStrategy strategy,
+    uint8 flag
+) external;
+```
+
+*Effects*:
+* Sets the strategy's pause flag to `flag`
+* Emits a `StrategyPauseStatusSet` event (also when `flag` equals the current flag)
+
+*Requirements*:
+* Caller MUST be a pauser in the `PauserRegistry`
+* `flag` MUST NOT exceed 3
+* `flag` MUST keep every bit that is already set (a pause can only add bits)
+
+#### `unpause`
+
+```solidity
+/**
+ * @notice Unpauses actions for a single strategy. Callable only by the unpauser.
+ * @param strategy The strategy to unpause actions for.
+ * @param flag The new pause flag.
+ * @dev Mirrors `Pausable.unpause`: `flag` may only clear bits that are currently set.
+ */
+function unpause(
+    IStrategy strategy,
+    uint8 flag
+) external;
+```
+
+*Effects*:
+* Sets the strategy's pause flag to `flag`
+* Emits a `StrategyPauseStatusSet` event
+
+*Requirements*:
+* Caller MUST be the unpauser in the `PauserRegistry`
+* `flag` MUST NOT set any bit that is not already set (an unpause can only clear bits)
+
+#### `paused`
+
+```solidity
+/**
+ * @notice Returns true if `action` is paused for `strategy`.
+ */
+function paused(
+    IStrategy strategy,
+    PauseAction action
+) external view returns (bool);
+```
+
+Implemented in `AllocationManagerView`.

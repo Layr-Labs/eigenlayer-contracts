@@ -1,0 +1,22 @@
+{
+    "name": "disable-burn-v1.14.1",
+    "from": ">=1.13.1 <1.14.1",
+    "to": "1.14.1",
+    "phases": [
+        {
+            "type": "eoa",
+            "filename": "1-deployImplementations.s.sol",
+            "description": "Deploy AllocationManagerView, AllocationManager, DelegationManager, EigenPodManager, EigenPod, and EmissionsController implementations"
+        },
+        {
+            "type": "multisig",
+            "filename": "2-queueUpgrade.s.sol",
+            "description": "Queue core upgrades, beacon chain ETH strategy pause, bEIGEN burn permission, and protocol version shipment"
+        },
+        {
+            "type": "multisig",
+            "filename": "3-completeUpgrade.s.sol",
+            "description": "Execute and validate the v1.14.1 upgrade, including the beacon chain ETH strategy pause, after the timelock delay"
+        }
+    ]
+}
