@@ -237,9 +237,15 @@ contract EigenPodUnitTests is EigenLayerUnitTestSetup, EigenPodPausingConstants,
     ///
     ///                     startCheckpoint Assertions
     ///
-    function check_StartCheckpoint_State(EigenPodUser staker) internal {
-        assert_ProofsRemainingEqualsActive(staker, "checkpoint proofs remaining should equal active validator count");
-        assert_Snap_Created_Checkpoint(staker, "staker should have created a new checkpoint");
+    /// @dev Checkpoints are proofless: they finalize when they start and only record the pod's ETH balance.
+    function check_StartCheckpoint_State(EigenPodUser staker) internal view {
+        EigenPod pod = staker.pod();
+        assertEq(pod.currentCheckpointTimestamp(), 0, "checkpoint should not stay open");
+        assertEq(
+            pod.withdrawableRestakedExecutionLayerGwei(),
+            uint64(address(pod).balance / 1 gwei),
+            "checkpoint should record the pod balance as checkpointed"
+        );
     }
 
     function assert_ProofsRemainingEqualsActive(EigenPodUser staker, string memory err) internal view {
@@ -429,27 +435,41 @@ contract EigenPodUnitTests_EPMFunctions is EigenPodUnitTests {
         pod.withdrawRestakedBeaconChainETH(recipient, randAmount);
     }
 
-    function testFuzz_withdrawRestakedBeaconChainETH_revert_withdrawAmountTooLarge(uint rand, address recipient, uint randAmountWei)
-        public
-    {
-        // Setup EigenPod Staker
+    /// @notice the amount is limited by the pod's ETH balance
+    function testFuzz_withdrawRestakedBeaconChainETH_revert_amountExceedsBalance(uint rand, address recipient, uint amountGwei) public {
         (EigenPodUser staker,) = _newEigenPodStaker({rand: rand});
         EigenPod pod = staker.pod();
-        (uint40[] memory validators,,) = staker.startValidators();
-        staker.verifyWithdrawalCredentials(validators);
-        beaconChain.advanceEpoch();
-        staker.startCheckpoint();
-        staker.completeCheckpoint();
+        cheats.deal(address(pod), 10 ether);
 
-        // ensure amount is too large
-        uint64 withdrawableRestakedExecutionLayerGwei = pod.withdrawableRestakedExecutionLayerGwei();
-        // Bound gwei amount to fit in uint64, then convert to wei to prevent overflow
-        uint amountGwei = bound(randAmountWei / 1 gwei, 0, type(uint64).max);
-        randAmountWei = amountGwei * 1 gwei;
-        cheats.assume(amountGwei > withdrawableRestakedExecutionLayerGwei);
+        amountGwei = bound(amountGwei, 10e9 + 1, type(uint64).max);
         cheats.expectRevert(IEigenPodErrors.InsufficientWithdrawableBalance.selector);
         cheats.prank(address(eigenPodManagerMock));
-        pod.withdrawRestakedBeaconChainETH(recipient, randAmountWei);
+        pod.withdrawRestakedBeaconChainETH(recipient, amountGwei * 1 gwei);
+    }
+
+    /// @notice ETH that no checkpoint has recorded can be withdrawn, and the checkpointed counter floors at zero
+    function testFuzz_withdrawRestakedBeaconChainETH_beyondCheckpointedETH(uint rand, uint recordedGwei, uint amountGwei) public {
+        (EigenPodUser staker,) = _newEigenPodStaker({rand: rand});
+        EigenPod pod = staker.pod();
+
+        // Record part of the pod's ETH with a checkpoint, then let more ETH arrive.
+        recordedGwei = bound(recordedGwei, 0, 10e9);
+        cheats.deal(address(pod), recordedGwei * 1 gwei);
+        staker.startCheckpoint();
+        cheats.deal(address(pod), 20 ether);
+        assertEq(pod.withdrawableRestakedExecutionLayerGwei(), recordedGwei, "setup: checkpointed ETH");
+
+        amountGwei = bound(amountGwei, recordedGwei, 20e9);
+        address recipient = cheats.addr(uint(123_456_789));
+
+        cheats.prank(address(eigenPodManagerMock));
+        cheats.expectEmit(true, true, true, true, address(pod));
+        emit RestakedBeaconChainETHWithdrawn(recipient, amountGwei * 1 gwei);
+        pod.withdrawRestakedBeaconChainETH(recipient, amountGwei * 1 gwei);
+
+        assertEq(recipient.balance, amountGwei * 1 gwei, "recipient should have received withdrawn balance");
+        assertEq(address(pod).balance, 20 ether - amountGwei * 1 gwei, "pod balance should have decreased by withdrawn eth");
+        assertEq(pod.withdrawableRestakedExecutionLayerGwei(), 0, "checkpointed ETH should floor at zero");
     }
 
     function testFuzz_withdrawRestakedBeaconChainETH(uint rand, uint randAmountWei) public {
@@ -643,40 +663,6 @@ contract EigenPodUnitTests_verifyWithdrawalCredentials is EigenPodUnitTests, Pro
         eigenPodManagerMock.pause(2**PAUSED_EIGENPODS_VERIFY_CREDENTIALS);
 
         cheats.expectRevert(IEigenPodErrors.CurrentlyPaused.selector);
-        staker.verifyWithdrawalCredentials(validators);
-    }
-
-    /// @notice beaconTimestamp must be after the current checkpoint
-    function testFuzz_revert_beaconTimestampInvalid() public {
-        cheats.warp(10 days);
-        (EigenPodUser staker,) = _newEigenPodStaker({rand: 0});
-        // Ensure we have more than one validator (_newEigenPodStaker allocates a nonzero amt of eth)
-        cheats.deal(address(staker), address(staker).balance + 32 ether);
-        (uint40[] memory validators,,) = staker.startValidators();
-
-        uint40[] memory firstValidator = new uint40[](1);
-        firstValidator[0] = validators[0];
-        staker.verifyWithdrawalCredentials(firstValidator);
-
-        // Start a checkpoint so `currentCheckpointTimestamp` is nonzero
-        staker.startCheckpoint();
-
-        // Try to verify withdrawal credentials at the current block
-        cheats.expectRevert(IEigenPodErrors.BeaconTimestampTooFarInPast.selector);
-        staker.verifyWithdrawalCredentials(validators);
-    }
-
-    /// @notice beaconTimestamp must be after the last checkpoint
-    function test_revert_beaconTimestampBeforeCheckpoint() public {
-        (EigenPodUser staker,) = _newEigenPodStaker({rand: 0});
-        (uint40[] memory validators,,) = staker.startValidators();
-
-        // Start a checkpoint so `currentCheckpointTimestamp` is nonzero
-        staker.startCheckpoint();
-        assertGt(staker.pod().lastCheckpointTimestamp(), 0, "lastCheckpointTimestamp should be nonzero");
-
-        // Try to verify withdrawal credentials at the current block, right at the checkpoint timestamp
-        cheats.expectRevert(IEigenPodErrors.BeaconTimestampBeforeLatestCheckpoint.selector);
         staker.verifyWithdrawalCredentials(validators);
     }
 
@@ -1011,30 +997,6 @@ contract EigenPodUnitTests_startCheckpoint is EigenPodUnitTests {
         staker.startCheckpoint();
     }
 
-    /// @notice startCheckpoint should revert if another checkpoint already in progress
-    function testFuzz_revert_checkpointAlreadyStarted(uint rand) public {
-        (EigenPodUser staker,) = _newEigenPodStaker({rand: rand});
-
-        (uint40[] memory validators,,) = staker.startValidators();
-        staker.verifyWithdrawalCredentials(validators);
-        staker.startCheckpoint();
-        cheats.expectRevert(IEigenPodErrors.CheckpointAlreadyActive.selector);
-        staker.startCheckpoint();
-    }
-
-    /// @notice startCheckpoint should revert if a checkpoint has already been completed this block
-    function testFuzz_revert_checkpointTwicePerBlock(uint rand) public {
-        (EigenPodUser staker,) = _newEigenPodStaker({rand: rand});
-
-        (uint40[] memory validators,,) = staker.startValidators();
-        staker.verifyWithdrawalCredentials(validators);
-        staker.startCheckpoint();
-        staker.completeCheckpoint();
-
-        cheats.expectRevert(IEigenPodErrors.CannotCheckpointTwiceInSingleBlock.selector);
-        staker.startCheckpoint();
-    }
-
     /// @notice if no rewards and revertIfNoBalance is set, startCheckpoint should revert
     function testFuzz_revert_revertIfNoBalanceIsSet(uint rand) public {
         (EigenPodUser staker,) = _newEigenPodStaker({rand: rand});
@@ -1049,39 +1011,104 @@ contract EigenPodUnitTests_startCheckpoint is EigenPodUnitTests {
         pod.startCheckpoint({revertIfNoBalance: true});
     }
 
-    /// @notice fuzz test an eigenpod with multiple validators and starting a checkpoint
+    /// @notice a checkpoint finalizes when it starts: it records the pod balance, credits no shares and leaves
+    /// `lastCheckpointTimestamp` untouched
     function testFuzz_startCheckpoint(uint rand) public {
         (EigenPodUser staker,) = _newEigenPodStaker({rand: rand});
         EigenPod pod = staker.pod();
 
         (uint40[] memory validators,,) = staker.startValidators();
         staker.verifyWithdrawalCredentials(validators);
+        cheats.deal(address(pod), 1 ether);
 
-        cheats.expectEmit(true, true, true, true, address(staker.pod()));
-        emit CheckpointCreated(uint64(block.timestamp), EIP_4788_ORACLE.timestampToBlockRoot(block.timestamp), validators.length);
-        staker.startCheckpoint();
-        check_StartCheckpoint_State(staker);
-        assertEq(
-            pod.currentCheckpoint().proofsRemaining, uint24(validators.length), "should have one proof remaining pre verified validator"
+        uint64 lastCheckpointTimestamp = pod.lastCheckpointTimestamp();
+        uint activeValidatorCount = pod.activeValidatorCount();
+
+        // No share update may reach the EigenPodManager.
+        cheats.expectCall(
+            address(eigenPodManagerMock), abi.encodeWithSelector(IEigenPodManager.recordBeaconChainETHBalanceUpdate.selector), 0
         );
+        cheats.expectEmit(true, true, true, true, address(pod));
+        emit CheckpointCreated(uint64(block.timestamp), bytes32(0), 0);
+        cheats.expectEmit(true, true, true, true, address(pod));
+        emit CheckpointFinalized(uint64(block.timestamp), 0);
+        staker.startCheckpoint();
+
+        check_StartCheckpoint_State(staker);
+        assertEq(pod.withdrawableRestakedExecutionLayerGwei(), 1e9, "ETH in the pod should be recorded");
+        assertEq(pod.lastCheckpointTimestamp(), lastCheckpointTimestamp, "lastCheckpointTimestamp should not change");
+        assertEq(pod.activeValidatorCount(), activeValidatorCount, "active validator count should not change");
+        assertEq(pod.currentCheckpoint().proofsRemaining, 0, "no proofs should be expected");
     }
 
-    /// @notice fuzz test an eigenpod with multiple validators and starting a checkpoint
+    /// @notice the proof submitter can start a checkpoint
     function testFuzz_startCheckpoint_AsProofSubmitter(uint rand) public {
         (EigenPodUser staker,) = _newEigenPodStaker({rand: rand});
         EigenPod pod = staker.pod();
 
         (uint40[] memory validators,,) = staker.startValidators();
         staker.verifyWithdrawalCredentials(validators);
+        beaconChain.advanceEpoch();
 
-        cheats.expectEmit(true, true, true, true, address(staker.pod()));
-        emit CheckpointCreated(uint64(block.timestamp), EIP_4788_ORACLE.timestampToBlockRoot(block.timestamp), validators.length);
+        cheats.expectEmit(true, true, true, true, address(pod));
+        emit CheckpointCreated(uint64(block.timestamp), bytes32(0), 0);
+        cheats.expectEmit(true, true, true, true, address(pod));
+        emit CheckpointFinalized(uint64(block.timestamp), 0);
         cheats.prank(pod.proofSubmitter());
         pod.startCheckpoint(false);
         check_StartCheckpoint_State(staker);
-        assertEq(
-            pod.currentCheckpoint().proofsRemaining, uint24(validators.length), "should have one proof remaining pre verified validator"
+    }
+
+    /// @notice more than one checkpoint can be recorded in a block
+    function testFuzz_startCheckpoint_twiceInOneBlock(uint rand) public {
+        (EigenPodUser staker,) = _newEigenPodStaker({rand: rand});
+        EigenPod pod = staker.pod();
+
+        (uint40[] memory validators,,) = staker.startValidators();
+        staker.verifyWithdrawalCredentials(validators);
+        beaconChain.advanceEpoch();
+
+        staker.startCheckpoint();
+        uint64 recordedGwei = pod.withdrawableRestakedExecutionLayerGwei();
+
+        cheats.deal(address(pod), address(pod).balance + 1 ether);
+        staker.startCheckpoint();
+        check_StartCheckpoint_State(staker);
+        assertEq(pod.withdrawableRestakedExecutionLayerGwei(), recordedGwei + 1e9, "new ETH should be recorded");
+    }
+
+    /// @notice ETH below one gwei is not a new balance for `revertIfNoBalance`
+    function testFuzz_revert_revertIfNoBalance_subGwei(uint rand, uint subGweiWei) public {
+        (EigenPodUser staker,) = _newEigenPodStaker({rand: rand});
+        EigenPod pod = staker.pod();
+        subGweiWei = bound(subGweiWei, 0, 1 gwei - 1);
+
+        (uint40[] memory validators,,) = staker.startValidators();
+        staker.verifyWithdrawalCredentials(validators);
+        beaconChain.advanceEpoch();
+        staker.startCheckpoint();
+
+        cheats.deal(address(pod), address(pod).balance + subGweiWei);
+        cheats.prank(pod.podOwner());
+        cheats.expectRevert(IEigenPodErrors.NoBalanceToCheckpoint.selector);
+        pod.startCheckpoint({revertIfNoBalance: true});
+    }
+
+    /// @notice a pod with no verified validators is credited no shares for ETH sent to it
+    function testFuzz_startCheckpoint_noValidators_creditsNoShares(uint rand, uint amountWei) public {
+        (EigenPodUser staker,) = _newEigenPodStaker({rand: rand});
+        EigenPod pod = staker.pod();
+        amountWei = bound(amountWei, 1 gwei, 1000 ether);
+        cheats.deal(address(pod), amountWei);
+
+        cheats.expectCall(
+            address(eigenPodManagerMock), abi.encodeWithSelector(IEigenPodManager.recordBeaconChainETHBalanceUpdate.selector), 0
         );
+        staker.startCheckpoint();
+
+        check_StartCheckpoint_State(staker);
+        assertEq(pod.withdrawableRestakedExecutionLayerGwei(), uint64(amountWei / 1 gwei), "ETH should be recorded");
+        assertEq(pod.lastCheckpointTimestamp(), 0, "lastCheckpointTimestamp should not change");
     }
 }
 
@@ -1114,266 +1141,82 @@ contract EigenPodUnitTests_verifyCheckpointProofs is EigenPodUnitTests {
         pod.verifyCheckpointProofs({balanceContainerProof: proofs.balanceContainerProof, proofs: proofs.balanceProofs});
     }
 
-    /// @notice should revert if fork timestamp zero
-    function test_revert_forkTimestampZero() public {
-        // Setup verifyCheckpointProofs
-        (EigenPodUser staker,) = _newEigenPodStaker({rand: 0});
-        (uint40[] memory validators,,) = staker.startValidators();
-        staker.verifyWithdrawalCredentials(validators);
-        beaconChain.advanceEpoch();
-        staker.startCheckpoint();
-
-        // Set forkTimestamp to zero
-        eigenPodManagerMock.setPectraForkTimestamp(0);
-
-        cheats.expectRevert(IEigenPodErrors.ForkTimestampZero.selector);
-        staker.completeCheckpoint();
-    }
-
-    /// @notice invalid proof length should revert
-    function testFuzz_revert_verifyBalanceContainerInvalidLengths(uint rand) public {
-        // Setup verifyCheckpointProofs
-        (EigenPodUser staker,) = _newEigenPodStaker({rand: rand});
-        EigenPod pod = staker.pod();
-        (uint40[] memory validators,,) = staker.startValidators();
-        staker.verifyWithdrawalCredentials(validators);
-        beaconChain.advanceEpoch();
-        staker.startCheckpoint();
-        CheckpointProofs memory proofs = beaconChain.getCheckpointProofs(validators, pod.currentCheckpointTimestamp());
-
-        // change the length of balanceContainerProof to cause a revert
-        proofs.balanceContainerProof.proof = new bytes(proofs.balanceContainerProof.proof.length + 1);
-
-        cheats.expectRevert(BeaconChainProofs.InvalidProofLength.selector);
-        pod.verifyCheckpointProofs({balanceContainerProof: proofs.balanceContainerProof, proofs: proofs.balanceProofs});
-    }
-
-    /// @notice change one of the bytes in the balanceContainer proof to cause a revert
-    function testFuzz_revert_verifyBalanceContainerInvalidProof(uint rand) public {
-        // Setup verifyCheckpointProofs
-        (EigenPodUser staker,) = _newEigenPodStaker({rand: rand});
-        EigenPod pod = staker.pod();
-        (uint40[] memory validators,,) = staker.startValidators();
-        staker.verifyWithdrawalCredentials(validators);
-        beaconChain.advanceEpoch();
-        staker.startCheckpoint();
-
-        CheckpointProofs memory proofs = beaconChain.getCheckpointProofs(validators, pod.currentCheckpointTimestamp());
-        // randomly change one of the bytes in the proof to make the proof invalid
-        bytes1 randValue = bytes1(keccak256(abi.encodePacked(proofs.balanceContainerProof.proof[0])));
-        proofs.balanceContainerProof.proof[0] = randValue;
-
-        cheats.expectRevert(BeaconChainProofs.InvalidProof.selector);
-        pod.verifyCheckpointProofs({balanceContainerProof: proofs.balanceContainerProof, proofs: proofs.balanceProofs});
-    }
-
-    /// @notice invalid balance proof length should revert
-    function testFuzz_revert_verifyValidatorBalanceInvalidLength(uint rand) public {
-        // Setup verifyCheckpointProofs
-        (EigenPodUser staker,) = _newEigenPodStaker({rand: rand});
-        EigenPod pod = staker.pod();
-        (uint40[] memory validators,,) = staker.startValidators();
-        staker.verifyWithdrawalCredentials(validators);
-        beaconChain.advanceEpoch();
-        staker.startCheckpoint();
-        CheckpointProofs memory proofs = beaconChain.getCheckpointProofs(validators, pod.currentCheckpointTimestamp());
-
-        // change the length of balance proof to cause a revert
-        proofs.balanceProofs[0].proof = new bytes(proofs.balanceProofs[0].proof.length + 1);
-
-        cheats.expectRevert(BeaconChainProofs.InvalidProofLength.selector);
-        pod.verifyCheckpointProofs({balanceContainerProof: proofs.balanceContainerProof, proofs: proofs.balanceProofs});
-    }
-
-    /// @notice change one of the bytes in one of the balance proofs to cause a revert
-    function testFuzz_revert_verifyValidatorBalanceInvalidProof(uint rand) public {
-        // Setup verifyCheckpointProofs
-        (EigenPodUser staker,) = _newEigenPodStaker({rand: rand});
-        EigenPod pod = staker.pod();
-        (uint40[] memory validators,,) = staker.startValidators();
-        staker.verifyWithdrawalCredentials(validators);
-        beaconChain.advanceEpoch();
-        staker.startCheckpoint();
-
-        CheckpointProofs memory proofs = beaconChain.getCheckpointProofs(validators, pod.currentCheckpointTimestamp());
-        // randomly change one of the bytes in the first proof to make the proof invalid
-        bytes1 randValue = bytes1(keccak256(abi.encodePacked(proofs.balanceProofs[0].proof[0])));
-        proofs.balanceProofs[0].proof[0] = randValue;
-
-        cheats.expectRevert(BeaconChainProofs.InvalidProof.selector);
-        pod.verifyCheckpointProofs({balanceContainerProof: proofs.balanceContainerProof, proofs: proofs.balanceProofs});
-    }
-
-    /// @notice test that verifyCheckpointProofs skips proofs submitted for non-ACTIVE validators
-    function testFuzz_verifyCheckpointProofs_skipIfNotActive(uint rand) public {
-        // Setup verifyCheckpointProofs
-        (EigenPodUser staker,) = _newEigenPodStaker({rand: rand});
-        EigenPod pod = staker.pod();
-
-        (uint40[] memory validators1,,) = staker.startValidators();
-
-        // Ensure we have more than one validator (_newEigenPodStaker allocates a nonzero amt of eth)
-        cheats.deal(address(staker), address(staker).balance + 32 ether);
-        (uint40[] memory validators2,,) = staker.startValidators();
-
-        // Create a joint set of validators & verify withdrawal credentials
-        uint40[] memory validators = new uint40[](validators1.length + validators2.length);
-        for (uint i = 0; i < validators1.length; i++) {
-            validators[i] = validators1[i];
-        }
-        for (uint i = 0; i < validators2.length; i++) {
-            validators[validators1.length + i] = validators2[i];
-        }
-        staker.verifyWithdrawalCredentials(validators);
-
-        // Exit a validator and advance epoch so the exit is picked up next checkpoint
-        uint40[] memory exitedValidator = new uint40[](1);
-        exitedValidator[0] = validators[0];
-        uint64 exitedBalanceGwei = staker.exitValidators(exitedValidator);
-        beaconChain.advanceEpoch_NoRewards();
-
-        staker.startCheckpoint();
-
-        CheckpointProofs memory proofs = beaconChain.getCheckpointProofs(exitedValidator, pod.currentCheckpointTimestamp());
-
-        // verify checkpoint proof for one exited validator
-        // manually create a snapshot here for Snap checks
-        timeMachine.createSnapshot();
-        pod.verifyCheckpointProofs({balanceContainerProof: proofs.balanceContainerProof, proofs: proofs.balanceProofs});
-        assertEq(0, pod.withdrawableRestakedExecutionLayerGwei(), "should not have updated withdrawable balance");
-        assertEq(pod.currentCheckpoint().proofsRemaining, validators.length - 1, "should have decreased proofs remaining by 1");
-        assert_Snap_Removed_ActiveValidatorCount(staker, 1, "should have removed one validator from active set");
-        assert_Snap_Removed_ActiveValidators(staker, exitedValidator, "should have set validator status to WITHDRAWN");
-
-        // attempt to submit the same proof and ensure that checkpoint did not progress
-        // the call should succeed, but nothing should happen
-        // manually create a snapshot here for Snap checks
-        timeMachine.createSnapshot();
-        pod.verifyCheckpointProofs({balanceContainerProof: proofs.balanceContainerProof, proofs: proofs.balanceProofs});
-
-        assertEq(0, pod.withdrawableRestakedExecutionLayerGwei(), "should not have updated withdrawable balance");
-        assertEq(pod.currentCheckpoint().proofsRemaining, validators.length - 1, "should not have decreased proofs remaining");
-        assert_Snap_Unchanged_ActiveValidatorCount(staker, "should have the same active validator count");
-
-        // finally, finish the checkpoint by submitting all proofs
-        proofs = beaconChain.getCheckpointProofs(validators, pod.currentCheckpointTimestamp());
-        // manually create a snapshot here for Snap checks
-        timeMachine.createSnapshot();
-        pod.verifyCheckpointProofs({balanceContainerProof: proofs.balanceContainerProof, proofs: proofs.balanceProofs});
-
-        assert_Snap_Unchanged_ActiveValidatorCount(staker, "should have the same active validator count after completing checkpoint");
-        assertEq(exitedBalanceGwei, pod.withdrawableRestakedExecutionLayerGwei(), "exited balance should now be withdrawable");
-        assertEq(pod.currentCheckpointTimestamp(), 0, "checkpoint should be complete");
-    }
-
-    /// @notice test that verifyCheckpointProofs skips duplicate checkpoint proofs
-    function testFuzz_verifyCheckpointProofs_skipIfAlreadyProven(uint rand) public {
-        // Setup verifyCheckpointProofs
-        (EigenPodUser staker,) = _newEigenPodStaker({rand: rand});
-        EigenPod pod = staker.pod();
-
-        (uint40[] memory validators1,,) = staker.startValidators();
-
-        // Ensure we have more than one validator (_newEigenPodStaker allocates a nonzero amt of eth)
-        cheats.deal(address(staker), address(staker).balance + 32 ether);
-        (uint40[] memory validators2,,) = staker.startValidators();
-
-        // Create a joint set of validators & verify withdrawal credentials
-        uint40[] memory validators = new uint40[](validators1.length + validators2.length);
-        for (uint i = 0; i < validators1.length; i++) {
-            validators[i] = validators1[i];
-        }
-        for (uint i = 0; i < validators2.length; i++) {
-            validators[validators1.length + i] = validators2[i];
-        }
-        staker.verifyWithdrawalCredentials(validators);
-
-        // Advance epoch and generate rewards on the beacon chain
-        beaconChain.advanceEpoch_NoWithdraw();
-
-        // select a single validator to submit multiple times
-        uint40[] memory singleValidator = new uint40[](1);
-        singleValidator[0] = validators[0];
-
-        staker.startCheckpoint();
-
-        CheckpointProofs memory proofs = beaconChain.getCheckpointProofs(singleValidator, pod.currentCheckpointTimestamp());
-
-        // verify checkpoint proof for one validator
-        pod.verifyCheckpointProofs({balanceContainerProof: proofs.balanceContainerProof, proofs: proofs.balanceProofs});
-        assertEq(pod.currentCheckpoint().proofsRemaining, validators.length - 1, "should have decreased proofs remaining by 1");
-
-        // attempt to submit the same proof and ensure that checkpoint did not progress
-        // the call should succeed, but nothing should happen
-        pod.verifyCheckpointProofs({balanceContainerProof: proofs.balanceContainerProof, proofs: proofs.balanceProofs});
-        assertEq(pod.currentCheckpoint().proofsRemaining, validators.length - 1, "should not have decreased proofs remaining");
-
-        // finally, finish the checkpoint by submitting all proofs
-        proofs = beaconChain.getCheckpointProofs(validators, pod.currentCheckpointTimestamp());
-        pod.verifyCheckpointProofs({balanceContainerProof: proofs.balanceContainerProof, proofs: proofs.balanceProofs});
-
-        assertEq(pod.currentCheckpointTimestamp(), 0, "checkpoint should be complete");
-        // Check ValidatorInfo values for each validator
-        for (uint i = 0; i < validators.length; i++) {
-            bytes32 pubkeyHash = beaconChain.pubkeyHash(validators[i]);
-
-            IEigenPodTypes.ValidatorInfo memory info = pod.validatorPubkeyHashToInfo(pubkeyHash);
-            assertEq(info.restakedBalanceGwei, beaconChain.currentBalance(validators[i]), "should have restaked full current balance");
-            assertEq(info.lastCheckpointedAt, pod.lastCheckpointTimestamp(), "should have recorded correct update time");
-        }
-    }
-
-    /// @notice test that verifyCheckpointProofs sets validators to WITHDRAWN if they are exited
-    function testFuzz_verifyCheckpointProofs_validatorExits(uint rand) public {
-        // Setup verifyCheckpointProofs
+    /// @notice a checkpoint left open from before checkpoints became proofless is abandoned by anyone, with no
+    /// proofs, and without changing shares or the checkpointed ETH
+    function testFuzz_verifyCheckpointProofs_abandonsOpenCheckpoint(uint rand, address caller) public {
         (EigenPodUser staker,) = _newEigenPodStaker({rand: rand});
         EigenPod pod = staker.pod();
         (uint40[] memory validators,,) = staker.startValidators();
         staker.verifyWithdrawalCredentials(validators);
 
-        // Exit validators and advance epoch so exits are picked up in next checkpoint
-        uint64 exitedBalanceGwei = staker.exitValidators(validators);
-        beaconChain.advanceEpoch_NoRewards();
+        uint64 openTimestamp = uint64(block.timestamp);
+        _setCurrentCheckpointTimestamp(pod, openTimestamp);
+        uint64 lastCheckpointTimestamp = pod.lastCheckpointTimestamp();
+        uint64 recordedGwei = pod.withdrawableRestakedExecutionLayerGwei();
 
-        staker.startCheckpoint();
+        BeaconChainProofs.BalanceContainerProof memory containerProof;
+        BeaconChainProofs.BalanceProof[] memory balanceProofs;
 
-        CheckpointProofs memory proofs = beaconChain.getCheckpointProofs(validators, pod.currentCheckpointTimestamp());
+        cheats.expectCall(
+            address(eigenPodManagerMock), abi.encodeWithSelector(IEigenPodManager.recordBeaconChainETHBalanceUpdate.selector), 0
+        );
+        cheats.expectEmit(true, true, true, true, address(pod));
+        emit CheckpointAbandoned(openTimestamp);
+        cheats.prank(caller);
+        pod.verifyCheckpointProofs({balanceContainerProof: containerProof, proofs: balanceProofs});
 
-        // Verify checkpoint proofs emit the expected values
-        _expectEventsVerifyCheckpointProofs(staker, validators, proofs.balanceProofs);
-        pod.verifyCheckpointProofs({balanceContainerProof: proofs.balanceContainerProof, proofs: proofs.balanceProofs});
-        assertEq(pod.currentCheckpointTimestamp(), 0, "checkpoint should be complete");
-
-        assertEq(pod.withdrawableRestakedExecutionLayerGwei(), exitedBalanceGwei, "exited balance should be withdrawable");
-
-        // Check ValidatorInfo values for each validator
-        for (uint i = 0; i < validators.length; i++) {
-            bytes32 pubkeyHash = beaconChain.pubkeyHash(validators[i]);
-
-            IEigenPodTypes.ValidatorInfo memory info = pod.validatorPubkeyHashToInfo(pubkeyHash);
-            assertEq(info.restakedBalanceGwei, 0, "should have 0 restaked balance");
-            assertEq(info.lastCheckpointedAt, pod.lastCheckpointTimestamp(), "should have recorded correct update time");
-            assertTrue(info.status == IEigenPodTypes.VALIDATOR_STATUS.WITHDRAWN, "should have recorded correct update time");
-        }
+        assertEq(pod.currentCheckpointTimestamp(), 0, "checkpoint should be abandoned");
+        assertEq(pod.lastCheckpointTimestamp(), lastCheckpointTimestamp, "lastCheckpointTimestamp should not change");
+        assertEq(pod.withdrawableRestakedExecutionLayerGwei(), recordedGwei, "checkpointed ETH should not change");
+        assertEq(pod.currentCheckpoint().prevBeaconBalanceGwei, 0, "stored checkpoint should be cleared");
     }
 
-    /// @notice fuzz test an eigenPod with multiple validators and verifyCheckpointProofs
-    function testFuzz_verifyCheckpointProofs(uint rand, bool epochRewards) public {
-        // Setup verifyCheckpointProofs
+    /// @notice startCheckpoint abandons a checkpoint left open from before checkpoints became proofless
+    function testFuzz_startCheckpoint_abandonsOpenCheckpoint(uint rand) public {
         (EigenPodUser staker,) = _newEigenPodStaker({rand: rand});
         EigenPod pod = staker.pod();
         (uint40[] memory validators,,) = staker.startValidators();
         staker.verifyWithdrawalCredentials(validators);
-        if (epochRewards) beaconChain.advanceEpoch();
-        else beaconChain.advanceEpoch_NoRewards();
+
+        uint64 openTimestamp = uint64(block.timestamp);
+        _setCurrentCheckpointTimestamp(pod, openTimestamp);
+
+        cheats.expectEmit(true, true, true, true, address(pod));
+        emit CheckpointAbandoned(openTimestamp);
+        cheats.expectEmit(true, true, true, true, address(pod));
+        emit CheckpointCreated(uint64(block.timestamp), bytes32(0), 0);
+        cheats.expectEmit(true, true, true, true, address(pod));
+        emit CheckpointFinalized(uint64(block.timestamp), 0);
         staker.startCheckpoint();
+        check_StartCheckpoint_State(staker);
+    }
 
-        CheckpointProofs memory proofs = beaconChain.getCheckpointProofs(validators, pod.currentCheckpointTimestamp());
+    /// @notice `revertIfNoBalance` reverts the whole call, so it does not abandon an open checkpoint when the pod
+    /// has no new ETH
+    function testFuzz_revert_startCheckpoint_revertIfNoBalance_keepsOpenCheckpoint(uint rand) public {
+        (EigenPodUser staker,) = _newEigenPodStaker({rand: rand});
+        EigenPod pod = staker.pod();
+        (uint40[] memory validators,,) = staker.startValidators();
+        staker.verifyWithdrawalCredentials(validators);
 
-        // Verify checkpoint proofs emit the expected values
-        _expectEventsVerifyCheckpointProofs(staker, validators, proofs.balanceProofs);
-        pod.verifyCheckpointProofs({balanceContainerProof: proofs.balanceContainerProof, proofs: proofs.balanceProofs});
-        assertEq(pod.currentCheckpointTimestamp(), 0, "checkpoint should be complete");
+        uint64 openTimestamp = uint64(block.timestamp);
+        _setCurrentCheckpointTimestamp(pod, openTimestamp);
+
+        cheats.prank(pod.podOwner());
+        cheats.expectRevert(IEigenPodErrors.NoBalanceToCheckpoint.selector);
+        pod.startCheckpoint({revertIfNoBalance: true});
+        assertEq(pod.currentCheckpointTimestamp(), openTimestamp, "checkpoint should still be open");
+    }
+
+    /// @dev Simulates a checkpoint opened under the proof-based implementation. `currentCheckpointTimestamp` is
+    /// packed after `lastCheckpointTimestamp` in storage slot 58.
+    function _setCurrentCheckpointTimestamp(EigenPod pod, uint64 timestamp) internal {
+        uint slot = 58;
+        uint offsetBits = 64;
+        bytes32 word = cheats.load(address(pod), bytes32(slot));
+        uint mask = uint(type(uint64).max) << offsetBits;
+        cheats.store(address(pod), bytes32(slot), bytes32((uint(word) & ~mask) | (uint(timestamp) << offsetBits)));
+        assertEq(pod.currentCheckpointTimestamp(), timestamp, "checkpoint should be open");
     }
 }
 
@@ -1656,8 +1499,11 @@ contract EigenPodUnitTests_verifyStaleBalance is EigenPodUnitTests {
         beaconChain.advanceEpoch();
         StaleBalanceProofs memory proofs = beaconChain.getStaleBalanceProofs(validator);
 
+        // The checkpoint a staleness proof starts is proofless, like any other.
         cheats.expectEmit(true, true, true, true, address(staker.pod()));
-        emit CheckpointCreated(uint64(block.timestamp), EIP_4788_ORACLE.timestampToBlockRoot(block.timestamp), validators.length);
+        emit CheckpointCreated(uint64(block.timestamp), bytes32(0), 0);
+        cheats.expectEmit(true, true, true, true, address(staker.pod()));
+        emit CheckpointFinalized(uint64(block.timestamp), 0);
         pod.verifyStaleBalance({
             beaconTimestamp: proofs.beaconTimestamp,
             stateRootProof: proofs.stateRootProof,
@@ -1695,28 +1541,6 @@ contract EigenPodUnitTests_DenebProofsAgainstPectra is EigenPodUnitTests {
             validatorFieldsProofs: proofs.validatorFieldsProofs,
             validatorFields: proofs.validatorFields
         });
-    }
-
-    function testFuzz_revert_completeCheckpoint_DenebAgainstPectra(uint24 rand) public {
-        // Forward proof timestamp so that EigenPods prove everything against Deneb state
-        eigenPodManagerMock.setPectraForkTimestamp(type(uint64).max);
-
-        // Setup verifyCheckpointProofs
-        (EigenPodUser staker,) = _newEigenPodStaker({rand: rand});
-        EigenPod pod = staker.pod();
-        (uint40[] memory validators,,) = staker.startValidators();
-        staker.verifyWithdrawalCredentials(validators);
-        beaconChain.advanceEpoch();
-
-        // Get checkpoint proofs on Deneb state
-        staker.startCheckpoint();
-        CheckpointProofs memory proofs = beaconChain.getCheckpointProofs(validators, pod.currentCheckpointTimestamp());
-
-        // Rewind proof timestamp such that EigenPods prove everything against Pectra state
-        eigenPodManagerMock.setPectraForkTimestamp(1 hours * 12);
-
-        cheats.expectRevert(BeaconChainProofs.InvalidProofLength.selector);
-        pod.verifyCheckpointProofs({balanceContainerProof: proofs.balanceContainerProof, proofs: proofs.balanceProofs});
     }
 }
 
@@ -1873,34 +1697,6 @@ contract EigenPodUnitTests_PectraFeatures is EigenPodUnitTests {
 
         cheats.deal(proofSubmitter, address(proofSubmitter).balance + fee);
         cheats.prank(proofSubmitter);
-        cheats.expectRevert(IEigenPodErrors.ValidatorNotActiveInPod.selector);
-        pod.requestConsolidation{value: fee}(cReqs);
-    }
-
-    /// @notice Revert when the target for consolidation is a WITHDRAWN validator (pod not disabled)
-    function testFuzz_revert_consolidationTargetWithdrawn(uint rand) public {
-        (EigenPodUser staker,) = _newEigenPodStaker(rand);
-        EigenPod pod = staker.pod();
-        address podOwner = pod.podOwner();
-
-        // Create an ACTIVE validator
-        (uint40[] memory validators,,) = staker.startValidators();
-        staker.verifyWithdrawalCredentials(validators);
-
-        // Exit from the beacon chain
-        staker.exitValidators(validators);
-        beaconChain.advanceEpoch_NoRewards();
-
-        // Checkpoint, setting the validator to WITHDRAWN
-        staker.startCheckpoint();
-        staker.completeCheckpoint();
-
-        uint fee = pod.getConsolidationRequestFee();
-        ConsolidationRequest[] memory cReqs = new ConsolidationRequest[](1);
-        cReqs[0] = ConsolidationRequest({srcPubkey: validators[0].toPubkey(), targetPubkey: validators[0].toPubkey()});
-
-        cheats.deal(podOwner, address(podOwner).balance + fee);
-        cheats.prank(podOwner);
         cheats.expectRevert(IEigenPodErrors.ValidatorNotActiveInPod.selector);
         pod.requestConsolidation{value: fee}(cReqs);
     }
@@ -2095,25 +1891,6 @@ contract EigenPodUnitTests_DisableRestaking is EigenPodUnitTests {
         eigenPod.disableRestaking();
     }
 
-    function test_disableRestaking_checkpointActive() public {
-        (EigenPodUser staker,) = _newEigenPodStaker(32 ether);
-        EigenPod pod = staker.pod();
-        (uint40[] memory validators, uint64 podBalanceGwei,) = staker.startValidators();
-        staker.verifyWithdrawalCredentials(validators);
-
-        cheats.deal(address(pod), podBalanceGwei * GWEI_TO_WEI);
-        staker.startCheckpoint();
-        assertTrue(pod.currentCheckpointTimestamp() != 0, "checkpoint should be active");
-
-        cheats.prank(address(eigenPodManagerMock));
-        pod.disableRestaking();
-        assertTrue(pod.restakingDisabled(), "pod should be disabled");
-
-        CheckpointProofs memory proofs = beaconChain.getCheckpointProofs(validators, pod.currentCheckpointTimestamp());
-        cheats.expectRevert(IEigenPodErrors.RestakingDisabled.selector);
-        pod.verifyCheckpointProofs({balanceContainerProof: proofs.balanceContainerProof, proofs: proofs.balanceProofs});
-    }
-
     function test_disableRestaking_legacyCheckpointSnapshot() public {
         // Emulate a pre-v1.6 finalized checkpoint retaining a nonzero `proofsRemaining`.
         cheats.store(address(eigenPod), bytes32(uint(61)), bytes32(uint(1)));
@@ -2142,34 +1919,6 @@ contract EigenPodUnitTests_DisableRestaking is EigenPodUnitTests {
             validatorIndices: new uint40[](0),
             validatorFieldsProofs: new bytes[](0),
             validatorFields: new bytes32[][](0)
-        });
-    }
-
-    /// @notice A disabled pod with an open checkpoint rejects an otherwise valid stale balance proof
-    function test_verifyStaleBalance_revert_restakingDisabled_checkpointActive() public {
-        (EigenPodUser staker,) = _newEigenPodStaker(32 ether);
-        EigenPod pod = staker.pod();
-        (uint40[] memory validators, uint64 podBalanceGwei,) = staker.startValidators();
-        staker.verifyWithdrawalCredentials(validators);
-
-        // Open a checkpoint and leave it open
-        cheats.deal(address(pod), podBalanceGwei * GWEI_TO_WEI);
-        staker.startCheckpoint();
-        assertTrue(pod.currentCheckpointTimestamp() != 0, "checkpoint should be active");
-
-        // Slash a validator so a stale balance proof would otherwise be valid
-        beaconChain.slashValidators(validators, BeaconChainMock.SlashType.Minor);
-        beaconChain.advanceEpoch();
-        StaleBalanceProofs memory proofs = beaconChain.getStaleBalanceProofs(validators[0]);
-
-        cheats.prank(address(eigenPodManagerMock));
-        pod.disableRestaking();
-
-        cheats.expectRevert(IEigenPodErrors.RestakingDisabled.selector);
-        pod.verifyStaleBalance({
-            beaconTimestamp: proofs.beaconTimestamp,
-            stateRootProof: proofs.stateRootProof,
-            proof: proofs.validatorProof
         });
     }
 

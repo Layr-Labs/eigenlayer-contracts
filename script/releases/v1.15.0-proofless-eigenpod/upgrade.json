@@ -1,0 +1,22 @@
+{
+    "name": "proofless-eigenpod-v1.15.0",
+    "from": ">=1.14.1 <1.15.0",
+    "to": "1.15.0",
+    "phases": [
+        {
+            "type": "eoa",
+            "filename": "1-deployImplementations.s.sol",
+            "description": "Deploy the EigenPod implementation with proofless checkpoints and balance-based withdrawals"
+        },
+        {
+            "type": "multisig",
+            "filename": "2-queueUpgrade.s.sol",
+            "description": "Queue the EigenPod beacon upgrade, the pause of credential and stale balance proofs, and protocol version shipment"
+        },
+        {
+            "type": "multisig",
+            "filename": "3-completeUpgrade.s.sol",
+            "description": "Execute and validate the v1.15.0 upgrade after the timelock delay"
+        }
+    ]
+}

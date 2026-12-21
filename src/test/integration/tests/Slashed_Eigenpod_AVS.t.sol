@@ -54,28 +54,6 @@ contract Integration_SlashedEigenpod_AVS_Base is IntegrationCheckUtils {
     }
 }
 
-contract Integration_SlashedEigenpod_AVS_Checkpoint is Integration_SlashedEigenpod_AVS_Base {
-    function _init() internal override {
-        super._init();
-
-        // 6. Slash
-        slashParams = _genSlashing_Rand(operator, operatorSet);
-        (slashId,) = avs.slashOperator(slashParams);
-        check_Base_Slashing_State(operator, allocateParams, slashParams, slashId);
-
-        beaconChain.advanceEpoch_NoRewards();
-    }
-
-    /// @dev Asserts that the DSF isn't updated after a slash & checkpoint with 0 balance
-    function testFuzz_deposit_delegate_allocate_slash_checkpointZeroBalance(uint24 _rand) public rand(_rand) {
-        // 7. Start & complete checkpoint
-        staker.startCheckpoint();
-        check_StartCheckpoint_State(staker);
-        staker.completeCheckpoint();
-        check_CompleteCheckpoint_ZeroBalanceDelta_State(staker);
-    }
-}
-
 contract Integration_SlashedEigenpod_AVS_Withdraw is Integration_SlashedEigenpod_AVS_Base {
     using Math for uint;
     using SlashingLib for uint;
@@ -120,23 +98,6 @@ contract Integration_SlashedEigenpod_AVS_Withdraw is Integration_SlashedEigenpod
         beaconChain.advanceEpoch_NoRewards();
     }
 
-    /// @dev Asserts that the DSF isn't updated after a slash/queue and a checkpoint with 0 balance.
-    /// @dev The staker should subsequently not be able to inflate their withdrawable shares
-    function testFuzz_deposit_delegate_allocate_slashAndQueue_checkpoint_redeposit(uint24 _rand) public rand(_rand) {
-        // 9.  Start & complete checkpoint.
-        staker.startCheckpoint();
-        check_StartCheckpoint_State(staker);
-        staker.completeCheckpoint();
-        check_CompleteCheckpoint_ZeroBalanceDelta_State(staker);
-
-        // 10. Redeposit
-        cheats.deal(address(staker), 32 ether);
-        (uint40[] memory newValidators, uint64 addedBeaconBalanceGwei,) = staker.startValidators();
-        beaconChain.advanceEpoch_NoRewards();
-        staker.verifyWithdrawalCredentials(newValidators);
-        check_VerifyWC_State(staker, newValidators, addedBeaconBalanceGwei);
-    }
-
     /// @dev Asserts that the staker cannot inflate withdrawable shares after redepositing
     function testFuzz_deposit_delegate_allocate_slashAndQueue_completeAsTokens_redeposit(uint24 _rand) public rand(_rand) {
         Withdrawal[] memory withdrawals = _getQueuedWithdrawals(staker);
@@ -158,22 +119,5 @@ contract Integration_SlashedEigenpod_AVS_Withdraw is Integration_SlashedEigenpod
         beaconChain.advanceEpoch_NoRewards();
         staker.verifyWithdrawalCredentials(newValidators);
         check_VerifyWC_State(staker, newValidators, addedBeaconBalanceGwei);
-    }
-
-    /// @dev Asserts that the staker cannot inflate withdrawable shares after checkpointing & completing as shares
-    function testFuzz_deposit_delegate_allocate_slashAndQueue_checkPoint_completeAsShares(uint24 _rand) public rand(_rand) {
-        Withdrawal[] memory withdrawals = _getQueuedWithdrawals(staker);
-        _rollBlocksForCompleteWithdrawals(withdrawals);
-        uint[] memory withdrawableShares = _calcWithdrawable(staker, strategies, initDepositShares);
-
-        // 9.  Start & complete checkpoint, since the next step does not.
-        staker.startCheckpoint();
-        check_StartCheckpoint_State(staker);
-        staker.completeCheckpoint();
-        check_CompleteCheckpoint_ZeroBalanceDelta_State(staker);
-
-        // 10. Complete withdrawal as shares. Deposit scaling factor is doubled because operator was slashed by half.
-        staker.completeWithdrawalAsShares(withdrawals[0]);
-        check_Withdrawal_AsShares_State(staker, operator, withdrawals[0], strategies, withdrawableShares);
     }
 }

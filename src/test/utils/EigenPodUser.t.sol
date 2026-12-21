@@ -259,7 +259,8 @@ contract EigenPodUser is Logger, TypeImporter {
         console.log("- proofs remaining", pod.currentCheckpoint().proofsRemaining);
 
         uint64 checkpointTimestamp = pod.currentCheckpointTimestamp();
-        if (checkpointTimestamp == 0) revert("User._completeCheckpoint: no existing checkpoint");
+        // Checkpoints are proofless and finalize when they start, so there is normally nothing to complete.
+        if (checkpointTimestamp == 0) return;
 
         CheckpointProofs memory proofs = beaconChain.getCheckpointProofs(validators, checkpointTimestamp);
         console.log("- submitting num checkpoint proofs", proofs.balanceProofs.length);
