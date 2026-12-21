@@ -187,7 +187,9 @@ contract Integration_ProoflessEigenPod is IntegrationCheckUtils {
 
         cheats.deal(address(pod), address(pod).balance + 1 ether);
         _startCheckpoint();
-        assertEq(pod.withdrawableRestakedExecutionLayerGwei(), uint64(address(pod).balance / 1 gwei), "later checkpoint records the balance");
+        assertEq(
+            pod.withdrawableRestakedExecutionLayerGwei(), uint64(address(pod).balance / 1 gwei), "later checkpoint records the balance"
+        );
     }
 
     /// revertIfNoBalance reverts once the pod balance is fully checkpointed.

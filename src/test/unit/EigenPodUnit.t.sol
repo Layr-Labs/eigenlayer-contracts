@@ -436,9 +436,7 @@ contract EigenPodUnitTests_EPMFunctions is EigenPodUnitTests {
     }
 
     /// @notice the amount is limited by the pod's ETH balance
-    function testFuzz_withdrawRestakedBeaconChainETH_revert_amountExceedsBalance(uint rand, address recipient, uint amountGwei)
-        public
-    {
+    function testFuzz_withdrawRestakedBeaconChainETH_revert_amountExceedsBalance(uint rand, address recipient, uint amountGwei) public {
         (EigenPodUser staker,) = _newEigenPodStaker({rand: rand});
         EigenPod pod = staker.pod();
         cheats.deal(address(pod), 10 ether);
@@ -1013,7 +1011,6 @@ contract EigenPodUnitTests_startCheckpoint is EigenPodUnitTests {
         pod.startCheckpoint({revertIfNoBalance: true});
     }
 
-
     /// @notice a checkpoint finalizes when it starts: it records the pod balance, credits no shares and leaves
     /// `lastCheckpointTimestamp` untouched
     function testFuzz_startCheckpoint(uint rand) public {
@@ -1545,7 +1542,6 @@ contract EigenPodUnitTests_DenebProofsAgainstPectra is EigenPodUnitTests {
             validatorFields: proofs.validatorFields
         });
     }
-
 }
 
 contract EigenPodUnitTests_PectraFeatures is EigenPodUnitTests {

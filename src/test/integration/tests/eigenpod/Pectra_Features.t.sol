@@ -51,9 +51,7 @@ contract Integration_Pectra_Features_Base is IntegrationCheckUtils {
         staker.startCheckpoint();
         check_StartCheckpoint_State(staker);
         assertEq(
-            staker.pod().withdrawableRestakedExecutionLayerGwei(),
-            amountWithdrawnGwei,
-            "withdrawn ETH should be recorded as checkpointed"
+            staker.pod().withdrawableRestakedExecutionLayerGwei(), amountWithdrawnGwei, "withdrawn ETH should be recorded as checkpointed"
         );
     }
 }

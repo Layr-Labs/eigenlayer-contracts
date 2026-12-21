@@ -120,5 +120,4 @@ contract Integration_SlashedEigenpod_AVS_Withdraw is Integration_SlashedEigenpod
         staker.verifyWithdrawalCredentials(newValidators);
         check_VerifyWC_State(staker, newValidators, addedBeaconBalanceGwei);
     }
-
 }

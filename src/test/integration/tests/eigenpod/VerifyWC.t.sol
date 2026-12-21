@@ -93,5 +93,4 @@ contract Integration_VerifyWC is IntegrationCheckUtils {
     ///                    VERIFY -> START -> COMPLETE CHECKPOINT
     ///                          (NATIVE ETH VARIANTS)
     ///
-
 }
