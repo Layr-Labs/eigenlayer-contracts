@@ -809,8 +809,12 @@ contract User is Logger, TypeImporter {
         console.log("- active validator count", pod.activeValidatorCount());
         console.log("- proofs remaining", pod.currentCheckpoint().proofsRemaining);
 
+        // Checkpoints are proofless and finalize when they start, so there is normally nothing to complete.
         uint64 checkpointTimestamp = pod.currentCheckpointTimestamp();
-        if (checkpointTimestamp == 0) revert("User._completeCheckpoint: no existing checkpoint");
+        if (checkpointTimestamp == 0) {
+            cheats.resumeTracing();
+            return;
+        }
 
         uint40[] memory activeValidators = getCheckpointableValidators();
 

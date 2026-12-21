@@ -348,11 +348,6 @@ abstract contract IntegrationBase is IntegrationDeployer, TypeImporter {
         assertEq(pod.currentCheckpoint().proofsRemaining, pod.activeValidatorCount(), err);
     }
 
-    function assert_CheckpointPodBalance(User staker, uint64 expectedPodBalanceGwei, string memory err) internal view {
-        EigenPod pod = staker.pod();
-        assertEq(pod.currentCheckpoint().podBalanceGwei, expectedPodBalanceGwei, err);
-    }
-
     function assert_MaxEqualsAllocatablePlusEncumbered(User operator, string memory err) internal view {
         Magnitudes[] memory mags = _getMagnitudes(operator, allStrats);
 
@@ -1980,13 +1975,6 @@ abstract contract IntegrationBase is IntegrationDeployer, TypeImporter {
         assertTrue(prevProofsRemaining != 0, err);
     }
 
-    function assert_Snap_Unchanged_Checkpoint(User staker, string memory err) internal {
-        uint64 curCheckpointTimestamp = _getCheckpointTimestamp(staker);
-        uint64 prevCheckpointTimestamp = _getPrevCheckpointTimestamp(staker);
-
-        assertEq(curCheckpointTimestamp, prevCheckpointTimestamp, err);
-    }
-
     function assert_Snap_Unchanged_CheckpointBlockRoot(User staker, string memory err) internal {
         bytes32 curBlockRoot = _getCheckpointBlockRoot(staker);
         bytes32 prevBlockRoot = _getPrevCheckpointBlockRoot(staker);
@@ -2000,6 +1988,10 @@ abstract contract IntegrationBase is IntegrationDeployer, TypeImporter {
         uint64 prevLastCheckpointTimestamp = _getPrevLastCheckpointTimestamp(staker);
 
         assertTrue(curLastCheckpointTimestamp > prevLastCheckpointTimestamp, err);
+    }
+
+    function assert_Snap_Unchanged_LastCheckpoint(User staker, string memory err) internal {
+        assertEq(_getLastCheckpointTimestamp(staker), _getPrevLastCheckpointTimestamp(staker), err);
     }
 
     function assert_Snap_Added_PodBalanceToWithdrawable(User staker, string memory err) internal {

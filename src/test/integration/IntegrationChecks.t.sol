@@ -27,26 +27,20 @@ contract IntegrationCheckUtils is IntegrationBase {
         assert_Snap_Added_ActiveValidators(staker, validators, "validators should each be active");
     }
 
+    /// @dev Checkpoints are proofless: they finalize when they start, credit no shares and do not touch the
+    /// beacon chain slashing factor, validator state or `lastCheckpointTimestamp`. They only record the pod's
+    /// ETH balance as checkpointed.
     function check_StartCheckpoint_State(User staker) internal {
-        assert_ProofsRemainingEqualsActive(staker, "checkpoint proofs remaining should equal active validator count");
-        assert_Snap_Created_Checkpoint(staker, "staker should have created a new checkpoint");
-    }
-
-    function check_StartCheckpoint_WithPodBalance_State(User staker, uint64 expectedPodBalanceGwei) internal {
-        check_StartCheckpoint_State(staker);
-
-        assert_CheckpointPodBalance(staker, expectedPodBalanceGwei, "checkpoint podBalanceGwei should equal expected");
-    }
-
-    function check_StartCheckpoint_NoValidators_State(User staker, uint64 sharesAddedGwei) internal {
-        assert_Snap_Added_Staker_DepositShares(
-            staker, BEACONCHAIN_ETH_STRAT, sharesAddedGwei * GWEI_TO_WEI, "should have added staker shares"
+        assertEq(_getCheckpointTimestamp(staker), 0, "checkpoint should not stay open");
+        assert_Snap_Unchanged_Staker_DepositShares(staker, "checkpoint should not change deposit shares");
+        assert_Snap_Unchanged_BCSF(staker, "checkpoint should not change the beacon chain slashing factor");
+        assert_Snap_Unchanged_ActiveValidatorCount(staker, "checkpoint should not change active validator count");
+        assert_Snap_Unchanged_LastCheckpoint(staker, "checkpoint should not change lastCheckpointTimestamp");
+        assertEq(
+            _getWithdrawableRestakedGwei(staker),
+            uint64(address(staker.pod()).balance / GWEI_TO_WEI),
+            "checkpoint should record the pod balance as checkpointed"
         );
-        assert_Snap_Added_WithdrawableGwei(staker, sharesAddedGwei, "should have added to withdrawable restaked gwei");
-
-        assert_Snap_Unchanged_ActiveValidatorCount(staker, "active validator count should remain 0");
-        assert_Snap_Updated_LastCheckpoint(staker, "last checkpoint timestamp should have increased");
-        assert_Snap_Unchanged_Checkpoint(staker, "current checkpoint timestamp should be unchanged");
     }
 
     function check_CompleteCheckpoint_State(User staker) internal {
@@ -57,82 +51,6 @@ contract IntegrationCheckUtils is IntegrationBase {
         assert_Snap_Removed_Checkpoint(staker, "should have deleted active checkpoint");
         assert_Snap_Updated_LastCheckpoint(staker, "last checkpoint timestamp should be updated");
         assert_Snap_Added_PodBalanceToWithdrawable(staker, "pod balance should have been added to withdrawable restaked exec layer gwei");
-    }
-
-    function check_CompleteCheckpoint_EarnOnBeacon_State(User staker, uint64 beaconBalanceAdded) internal {
-        check_CompleteCheckpoint_State(staker);
-
-        uint balanceAddedWei = beaconBalanceAdded * GWEI_TO_WEI;
-        assert_Snap_Added_Staker_DepositShares(
-            staker, BEACONCHAIN_ETH_STRAT, balanceAddedWei, "should have increased shares by excess beacon balance"
-        );
-        assert_Snap_Unchanged_BCSF(staker, "BCSF should be unchanged");
-    }
-
-    function check_CompleteCheckpoint_WithPodBalance_State(User staker, uint64 expectedPodBalanceGwei) internal {
-        check_CompleteCheckpoint_State(staker);
-
-        assert_Snap_Added_WithdrawableGwei(
-            staker, expectedPodBalanceGwei, "should have added expected gwei to withdrawable restaked exec layer gwei"
-        );
-    }
-
-    /// @dev Common checks for all slashing states, irrespective of validator exits
-    function check_CompleteCheckpoint_WithSlashing_State_Base(User staker) internal {
-        check_CompleteCheckpoint_State(staker);
-
-        assert_Snap_Unchanged_Staker_DepositShares(staker, "staker shares should not have decreased");
-        assert_Snap_Decreased_BCSF(staker, "BCSF should decrease");
-        assert_Snap_Unchanged_DSF(staker, BEACONCHAIN_ETH_STRAT.toArray(), "DSF should be unchanged");
-        assert_SlashableStake_Decrease_BCSlash(staker);
-    }
-
-    function check_CompleteCheckpoint_WithSlashing_Exits_State_Base(User staker, uint40[] memory slashedValidators) internal {
-        check_CompleteCheckpoint_WithSlashing_State_Base(staker);
-
-        // Validator exits
-        assert_Snap_Removed_ActiveValidatorCount(staker, slashedValidators.length, "should have decreased active validator count");
-        assert_Snap_Removed_ActiveValidators(staker, slashedValidators, "exited validators should each be WITHDRAWN");
-
-        // System Vars
-        assert_Snap_Decreased_BCSF(staker, "BCSF should decrease");
-        assert_Snap_Unchanged_DSF(staker, BEACONCHAIN_ETH_STRAT.toArray(), "DSF should be unchanged");
-        assert_SlashableStake_Decrease_BCSlash(staker);
-    }
-
-    /// @dev Includes validator exits
-    function check_CompleteCheckpoint_WithSlashing_State(User staker, uint40[] memory slashedValidators, uint64 slashedAmountGwei)
-        internal
-    {
-        check_CompleteCheckpoint_WithSlashing_Exits_State_Base(staker, slashedValidators);
-
-        // Prove withdrawable shares decrease
-        assert_Snap_Removed_Staker_WithdrawableShares(
-            staker, BEACONCHAIN_ETH_STRAT, slashedAmountGwei * GWEI_TO_WEI, "should have decreased withdrawable shares by slashed amount"
-        );
-    }
-
-    /// @dev Same as above, but BCSF must be zero on a full slash
-    function check_CompleteCheckpoint_FullySlashed_State(User staker, uint40[] memory slashedValidators, uint64 slashedAmountGwei)
-        internal
-    {
-        check_CompleteCheckpoint_WithSlashing_State(staker, slashedValidators, slashedAmountGwei);
-        assert_Zero_BCSF(staker, "BCSF should be 0");
-    }
-
-    function check_CompleteCheckpoint_WithSlashing_HandleRoundDown_State(
-        User staker,
-        uint40[] memory slashedValidators,
-        uint64 slashedAmountGwei
-    ) internal {
-        check_CompleteCheckpoint_WithSlashing_Exits_State_Base(staker, slashedValidators);
-
-        assert_Snap_Removed_Staker_WithdrawableShares_AtLeast(
-            staker,
-            BEACONCHAIN_ETH_STRAT,
-            slashedAmountGwei * GWEI_TO_WEI,
-            "should have decreased withdrawable shares by at least slashed amount"
-        );
     }
 
     /// @notice Used for edge cases where rounding behaviors of magnitudes close to 1 are tested.
@@ -149,55 +67,6 @@ contract IntegrationCheckUtils is IntegrationBase {
         assert_Snap_Unchanged_ActiveValidatorCount(staker, "should not have changed active validator count");
         assert_Snap_Decreased_BCSF(staker, "BCSF should decrease");
         assert_Snap_Unchanged_DSF(staker, BEACONCHAIN_ETH_STRAT.toArray(), "DSF should be unchanged");
-    }
-
-    function check_CompleteCheckpoint_WithCLSlashing_State(User staker, uint64 slashedAmountGwei) internal {
-        check_CompleteCheckpoint_WithSlashing_State_Base(staker);
-
-        assert_Snap_Removed_Staker_WithdrawableShares(
-            staker, BEACONCHAIN_ETH_STRAT, slashedAmountGwei * GWEI_TO_WEI, "should have decreased withdrawable shares by slashed amount"
-        );
-        assert_Snap_Unchanged_ActiveValidatorCount(staker, "should not have changed active validator count");
-    }
-
-    function check_CompleteCheckpoint_WithCLSlashing_HandleRoundDown_State(User staker, uint64 slashedAmountGwei) internal {
-        check_CompleteCheckpoint_WithSlashing_State_Base(staker);
-
-        assert_Snap_Removed_Staker_WithdrawableShares_AtLeast(
-            staker,
-            BEACONCHAIN_ETH_STRAT,
-            slashedAmountGwei * GWEI_TO_WEI,
-            "should have decreased withdrawable shares by at least slashed amount"
-        );
-        assert_Snap_Unchanged_ActiveValidatorCount(staker, "should not have changed active validator count");
-    }
-
-    function check_CompleteCheckpoint_WithExits_State(User staker, uint40[] memory exitedValidators, uint64 exitedBalanceGwei) internal {
-        check_CompleteCheckpoint_WithPodBalance_State(staker, exitedBalanceGwei);
-
-        assert_Snap_Unchanged_Staker_DepositShares(staker, "staker should not have changed shares");
-        assert_Snap_Added_BalanceExitedGwei(staker, exitedBalanceGwei, "should have attributed expected gwei to exited balance");
-        assert_Snap_Removed_ActiveValidatorCount(staker, exitedValidators.length, "should have decreased active validator count");
-        assert_Snap_Removed_ActiveValidators(staker, exitedValidators, "exited validators should each be WITHDRAWN");
-    }
-
-    function check_CompleteCheckpoint_WithConsolidations_State(User staker, uint40[] memory consolidatedValidators) internal {
-        check_CompleteCheckpoint_State(staker);
-
-        assert_Snap_Unchanged_Staker_DepositShares(staker, "staker should not have changed shares");
-        assert_Snap_Unchanged_WithdrawableGwei(staker, "withdrawal gwei should not have increased");
-        assert_Snap_Removed_ActiveValidatorCount(staker, consolidatedValidators.length, "should have decreased active validator count");
-        assert_Snap_Removed_ActiveValidators(staker, consolidatedValidators, "consolidated validators should each be WITHDRAWN");
-    }
-
-    function check_CompleteCheckpoint_ZeroBalanceDelta_State(User staker) internal {
-        check_CompleteCheckpoint_State(staker);
-
-        assert_Snap_Unchanged_Staker_DepositShares(staker, "staker deposit shares should not have decreased");
-        assert_Snap_Unchanged_Staker_WithdrawableShares(
-            staker, BEACONCHAIN_ETH_STRAT.toArray(), "staker withdrawable shares should not have decreased"
-        );
-        assert_Snap_Unchanged_DSF(staker, BEACONCHAIN_ETH_STRAT.toArray(), "staker DSF should not have changed");
     }
 
     ///
@@ -1085,101 +954,6 @@ contract IntegrationCheckUtils is IntegrationBase {
         assert_Snap_Removed_AllocatedSet(operator, allocateParams.operatorSet, "should not have updated allocated sets");
         assert_Snap_Removed_AllocatedStrats(
             operator, allocateParams.operatorSet, slashParams.strategies, "should not have updated allocated strategies"
-        );
-    }
-
-    ///
-    ///                             DUAL SLASHING CHECKS
-    ///
-    function check_CompleteCheckpoint_AfterAVSSlash_BCSlash(
-        User staker,
-        uint40[] memory slashedValidators,
-        uint depositShares,
-        uint64 slashedBalanceGwei,
-        AllocateParams memory allocateParams,
-        SlashingParams memory slashingParams
-    ) internal {
-        check_CompleteCheckpoint_WithSlashing_Exits_State_Base(staker, slashedValidators);
-
-        // From the original shares to the BC slash (AVS slash in between), the shares should have decreased by at least the BC slash amount
-        assert_withdrawableSharesDecreasedByAtLeast(
-            staker,
-            BEACONCHAIN_ETH_STRAT,
-            depositShares,
-            uint(slashedBalanceGwei * GWEI_TO_WEI),
-            "should have decreased withdrawable shares by at least the BC slash amount"
-        );
-
-        // Calculate the withdrawable shares
-        assert_Snap_StakerWithdrawableShares_AfterAVSSlash_BCSlash(
-            staker, allocateParams, slashingParams, "should have decreased withdrawable shares correctly"
-        );
-    }
-
-    function check_CompleteCheckpoint_AfterAVSSlash_ValidatorProven_BCSlash(
-        User staker,
-        uint40[] memory slashedValidators,
-        uint originalWithdrawableShares,
-        uint extraValidatorShares,
-        AllocateParams memory allocateParams,
-        SlashingParams memory slashingParams
-    ) internal {
-        // Checkpoint State
-        check_CompleteCheckpoint_WithSlashing_Exits_State_Base(staker, slashedValidators);
-
-        assert_Snap_StakerWithdrawableShares_AVSSlash_ValidatorProven_BCSlash(
-            staker,
-            originalWithdrawableShares,
-            extraValidatorShares,
-            allocateParams,
-            slashingParams,
-            "should have decreased withdrawable shares correctly"
-        );
-    }
-
-    /// @dev Assumes the eth deposit was greater than the amount slashed
-    function check_CompleteCheckpoint_AfterAVSSlash_ETHDeposit_BCSlash(
-        User staker,
-        uint40[] memory slashedValidators,
-        uint64 slashedBalanceGwei,
-        uint beaconSharesAddedGwei
-    ) internal {
-        // Checkpoint State - can't use base check since a BC balance decrease isn't occurring
-        check_CompleteCheckpoint_State(staker);
-        assert_Snap_Removed_ActiveValidatorCount(staker, slashedValidators.length, "should have decreased active validator count");
-        assert_Snap_Removed_ActiveValidators(staker, slashedValidators, "exited validators should each be WITHDRAWN");
-
-        // Share check.
-        // DSF and deposit shares should increase because our deposit amount is larger than the slash amount
-        uint sharesAdded = uint(beaconSharesAddedGwei - slashedBalanceGwei) * GWEI_TO_WEI;
-        assert_Snap_Unchanged_BCSF(staker, "BCSF should be unchanged");
-        assert_Snap_Increased_DSF(staker, BEACONCHAIN_ETH_STRAT.toArray(), "DSF should be increases");
-        assert_Snap_Added_Staker_DepositShares(staker, BEACONCHAIN_ETH_STRAT, sharesAdded, "staker deposit shares should have increased");
-
-        assert_Snap_Added_Staker_WithdrawableShares_AtLeast(
-            staker,
-            BEACONCHAIN_ETH_STRAT.toArray(),
-            sharesAdded.toArrayU256(),
-            "staker withdrawable shares should increase by diff of deposit and slash"
-        );
-    }
-
-    function check_CompleteCheckpoint_FullDualSlashes(
-        User staker,
-        uint40[] memory slashedValidators,
-        AllocateParams memory allocateParams,
-        SlashingParams memory slashingParams
-    ) internal {
-        check_CompleteCheckpoint_WithSlashing_Exits_State_Base(staker, slashedValidators);
-
-        // Assert no withdrawable shares
-        assert_Zero_WithdrawableShares(staker, BEACONCHAIN_ETH_STRAT, "should not have any withdrawable shares");
-        assert_Snap_Unchanged_Staker_WithdrawableShares(
-            staker, BEACONCHAIN_ETH_STRAT.toArray(), "should not have any change in withdrawable shares"
-        );
-
-        assert_Snap_StakerWithdrawableShares_AfterAVSSlash_BCSlash(
-            staker, allocateParams, slashingParams, "should have decreased withdrawable shares correctly"
         );
     }
 
