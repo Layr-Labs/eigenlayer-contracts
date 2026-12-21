@@ -31,16 +31,16 @@ interface IEigenPodErrors {
 
     /// @dev Thrown when no active checkpoints are found.
     error NoActiveCheckpoint();
-    /// @dev Thrown if an uncompleted checkpoint exists.
+    /// @dev No longer thrown: starting a checkpoint abandons any checkpoint that is still open.
     error CheckpointAlreadyActive();
     /// @dev Thrown if there's not a balance available to checkpoint.
     error NoBalanceToCheckpoint();
-    /// @dev Thrown when attempting to create a checkpoint twice within a given block.
+    /// @dev No longer thrown: proofless checkpoints can be recorded more than once in a block.
     error CannotCheckpointTwiceInSingleBlock();
 
     /// Withdrawing
 
-    /// @dev Thrown when amount exceeds `restakedExecutionLayerGwei`.
+    /// @dev Thrown when amount exceeds the pod's ETH balance.
     error InsufficientWithdrawableBalance();
     /// @dev Thrown when attempting to call a function disabled after `disableRestaking`.
     error RestakingDisabled();
@@ -159,13 +159,18 @@ interface IEigenPodEvents is IEigenPodTypes {
         uint256 validatorCount
     );
 
-    /// @notice Emitted when a checkpoint is finalized
+    /// @notice Emitted when a checkpoint left open from before checkpoints became proofless is abandoned
+    event CheckpointAbandoned(uint64 indexed checkpointTimestamp);
+
+    /// @notice Emitted when a checkpoint is finalized. Proofless checkpoints finalize when they are created, with a
+    /// `totalShareDeltaWei` of zero.
     event CheckpointFinalized(uint64 indexed checkpointTimestamp, int256 totalShareDeltaWei);
 
-    /// @notice Emitted when a validator is proven for a given checkpoint
+    /// @notice Emitted when a validator is proven for a given checkpoint. No longer emitted: checkpoints are proofless.
     event ValidatorCheckpointed(uint64 indexed checkpointTimestamp, bytes32 indexed pubkeyHash);
 
-    /// @notice Emitted when a validator is proven to have 0 balance at a given checkpoint
+    /// @notice Emitted when a validator is proven to have 0 balance at a given checkpoint. No longer emitted:
+    /// checkpoints are proofless.
     event ValidatorWithdrawn(uint64 indexed checkpointTimestamp, bytes32 indexed pubkeyHash);
 
     /// @notice Emitted when a consolidation request is initiated where source == target
@@ -210,12 +215,15 @@ interface IEigenPod is IEigenPodErrors, IEigenPodEvents {
     /// @dev Callable only by the EigenPodManager after staker-level checks pass.
     /// @dev Afterwards `stake`, `verifyWithdrawalCredentials`, `startCheckpoint`, `verifyStaleBalance`,
     /// `verifyCheckpointProofs` and `withdrawRestakedBeaconChainETH` revert with `RestakingDisabled`.
-    /// A checkpoint open at that point can never be completed.
+    /// A checkpoint open at that point stays open: it can be neither completed nor abandoned.
     function disableRestaking() external;
 
     /// @notice Transfers `amountWei` from this contract to the `recipient`. Only callable by the EigenPodManager as part
     /// of the DelegationManager's withdrawal flow.
     /// @dev `amountWei` is not required to be a whole Gwei amount. Amounts less than a Gwei multiple may be unrecoverable due to Gwei conversion.
+    /// @dev The amount is limited by the pod's ETH balance, not by `withdrawableRestakedExecutionLayerGwei`, which is
+    /// reduced by the amount paid and floored at zero.
+    /// @dev Reverts if restaking is disabled.
     function withdrawRestakedBeaconChainETH(
         address recipient,
         uint256 amount
@@ -227,38 +235,33 @@ interface IEigenPod is IEigenPodErrors, IEigenPodEvents {
         address recipient
     ) external;
 
-    /// @dev Create a checkpoint used to prove this pod's active validator set. Checkpoints are completed
-    /// by submitting one checkpoint proof per ACTIVE validator. During the checkpoint process, the total
-    /// change in ACTIVE validator balance is tracked, and any validators with 0 balance are marked `WITHDRAWN`.
-    /// @dev Once finalized, the pod owner is awarded shares corresponding to:
-    /// - the total change in their ACTIVE validator balances
-    /// - any ETH in the pod not already awarded shares
-    /// @dev A checkpoint cannot be created if the pod already has an outstanding checkpoint. If
-    /// this is the case, the pod owner MUST complete the existing checkpoint before starting a new one.
-    /// @dev Reverts if restaking is disabled; a checkpoint left open when the pod was disabled can never be completed.
-    /// @param revertIfNoBalance Forces a revert if the pod ETH balance is 0. This allows the pod owner
-    /// to prevent accidentally starting a checkpoint that will not increase their shares
+    /// @dev Records a checkpoint without beacon chain proofs, which stop working at Glamsterdam. The checkpoint
+    /// finalizes immediately: it credits no shares and leaves the beacon chain slashing factor unchanged, and it
+    /// records the pod's ETH balance in `withdrawableRestakedExecutionLayerGwei`.
+    /// @dev Abandons any checkpoint left open from before checkpoints became proofless (emits `CheckpointAbandoned`).
+    /// @dev Does not update `lastCheckpointTimestamp`, which keeps the timestamp of the last checkpoint completed with
+    /// beacon chain proofs.
+    /// @dev Reverts if restaking is disabled.
+    /// @param revertIfNoBalance Forces a revert if none of the pod's ETH balance is new since the last checkpoint
     function startCheckpoint(
         bool revertIfNoBalance
     ) external;
 
-    /// @dev Progress the current checkpoint towards completion by submitting one or more validator
-    /// checkpoint proofs. Anyone can call this method to submit proofs towards the current checkpoint.
-    /// For each validator proven, the current checkpoint's `proofsRemaining` decreases.
-    /// @dev If the checkpoint's `proofsRemaining` reaches 0, the checkpoint is finalized.
-    /// (see `_updateCheckpoint` for more details)
-    /// @dev This method can only be called when there is a currently-active checkpoint, and reverts
-    /// if restaking is disabled.
-    /// @param balanceContainerProof proves the beacon's current balance container root against a checkpoint's `beaconBlockRoot`
-    /// @param proofs Proofs for one or more validator current balances against the `balanceContainerRoot`
+    /// @dev Checkpoints no longer apply beacon chain proofs, and the proofs are ignored. If a checkpoint left open
+    /// from before checkpoints became proofless is still open, it is abandoned without being applied (emits
+    /// `CheckpointAbandoned`): the pod balance it recorded may since have been withdrawn, so applying it could credit
+    /// shares for ETH that has left the pod.
+    /// @dev Reverts if no checkpoint is open, or if restaking is disabled. A checkpoint started by `startCheckpoint`
+    /// finalizes immediately, so calling this method after it reverts with `NoActiveCheckpoint`.
+    /// @param balanceContainerProof Ignored
+    /// @param proofs Ignored
     function verifyCheckpointProofs(
         BeaconChainProofs.BalanceContainerProof calldata balanceContainerProof,
         BeaconChainProofs.BalanceProof[] calldata proofs
     ) external;
 
     /// @dev Verify one or more validators have their withdrawal credentials pointed at this EigenPod, and award
-    /// shares based on their effective balance. Proven validators are marked `ACTIVE` within the EigenPod, and
-    /// future checkpoint proofs will need to include them.
+    /// shares based on their effective balance. Proven validators are marked `ACTIVE` within the EigenPod.
     /// @dev Withdrawal credential proofs MUST NOT be older than `currentCheckpointTimestamp`.
     /// @dev Validators proven via this method MUST NOT have an exit epoch set already.
     /// @param beaconTimestamp the beacon chain timestamp sent to the 4788 oracle contract. Corresponds
@@ -279,8 +282,8 @@ interface IEigenPod is IEigenPodErrors, IEigenPodEvents {
     /// @dev Prove that one of this pod's active validators was slashed on the beacon chain. A successful
     /// staleness proof allows the caller to start a checkpoint.
     ///
-    /// @dev Note that in order to start a checkpoint, any existing checkpoint must already be completed!
-    /// (See `_startCheckpoint` for details)
+    /// @dev The checkpoint this starts is proofless: it credits no shares and does not lower the beacon chain
+    /// slashing factor. It abandons any checkpoint that is still open. (See `_startCheckpoint` for details)
     ///
     /// @dev Note that this method allows anyone to start a checkpoint as soon as a slashing occurs on the beacon
     /// chain. This is intended to make it easier to external watchers to keep a pod's balance up to date.
@@ -288,9 +291,7 @@ interface IEigenPod is IEigenPodErrors, IEigenPodEvents {
     /// @dev Note too that beacon chain slashings are not instant. There is a delay between the initial slashing event
     /// and the validator's final exit back to the execution layer. During this time, the validator's balance may or
     /// may not drop further due to a correlation penalty. This method allows proof of a slashed validator
-    /// to initiate a checkpoint for as long as the validator remains on the beacon chain. Once the validator
-    /// has exited and been checkpointed at 0 balance, they are no longer "checkpoint-able" and cannot be proven
-    /// "stale" via this method.
+    /// to initiate a checkpoint for as long as the validator remains on the beacon chain.
     /// See https://eth2book.info/capella/part3/transition/epoch/#slashings for more info.
     ///
     /// @param beaconTimestamp the beacon chain timestamp sent to the 4788 oracle contract. Corresponds
@@ -435,8 +436,8 @@ interface IEigenPod is IEigenPodErrors, IEigenPodEvents {
     /// @dev If this address is NOT set, only the podOwner can call `startCheckpoint` and `verifyWithdrawalCredentials`
     function proofSubmitter() external view returns (address);
 
-    /// @notice Native ETH in the pod that has been accounted for in a checkpoint (denominated in gwei).
-    /// This amount is withdrawable from the pod via the DelegationManager withdrawal flow.
+    /// @notice Native ETH in the pod as of the last checkpoint (denominated in gwei), less the ETH withdrawn since.
+    /// @dev This is not a limit on withdrawals, which are paid from the pod's ETH balance.
     function withdrawableRestakedExecutionLayerGwei() external view returns (uint64);
 
     /// @notice The single EigenPodManager for EigenLayer
@@ -471,17 +472,19 @@ interface IEigenPod is IEigenPodErrors, IEigenPodEvents {
     /// @notice Number of validators with proven withdrawal credentials, who do not have proven full withdrawals
     function activeValidatorCount() external view returns (uint256);
 
-    /// @notice The timestamp of the last checkpoint finalized
+    /// @notice The timestamp of the last checkpoint finalized with beacon chain proofs. Proofless checkpoints do not
+    /// update it.
     function lastCheckpointTimestamp() external view returns (uint64);
 
     /// @notice The timestamp of the currently-active checkpoint. Will be 0 if there is not active checkpoint
     function currentCheckpointTimestamp() external view returns (uint64);
 
-    /// @notice Returns the currently-active checkpoint
-    /// If there's not an active checkpoint, this method returns the checkpoint that was last active.
+    /// @notice Returns the checkpoint data stored by the last checkpoint that used beacon chain proofs.
+    /// @dev Proofless checkpoints do not store a checkpoint, and abandoning an open checkpoint clears this data.
     function currentCheckpoint() external view returns (Checkpoint memory);
 
     /// @notice For each checkpoint, the total balance attributed to exited validators, in gwei
+    /// @dev Only checkpoints completed with beacon chain proofs have a value. Proofless checkpoints record nothing.
     ///
     /// NOTE that the values added to this mapping are NOT guaranteed to capture the entirety of a validator's
     /// exit - rather, they capture the total change in a validator's balance when a checkpoint shows their

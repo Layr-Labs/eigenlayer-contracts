@@ -125,66 +125,14 @@ contract EigenPod is Initializable, ReentrancyGuardUpgradeable, EigenPodPausingC
         BeaconChainProofs.BalanceContainerProof calldata balanceContainerProof,
         BeaconChainProofs.BalanceProof[] calldata proofs
     ) external onlyWhenNotPaused(PAUSED_EIGENPODS_VERIFY_CHECKPOINT_PROOFS) {
-        // A checkpoint left open when the pod was disabled can no longer be completed.
+        // Checkpoints no longer apply beacon chain proofs. A checkpoint left open from before they became proofless
+        // cannot be finished: its proofs can no longer be verified, and the pod balance it recorded may since have
+        // been withdrawn, so applying it could credit shares for ETH that has left the pod. It is abandoned instead.
+        balanceContainerProof;
+        proofs;
         require(!restakingDisabled, RestakingDisabled());
-        uint64 checkpointTimestamp = currentCheckpointTimestamp;
-        require(checkpointTimestamp != 0, NoActiveCheckpoint());
-
-        Checkpoint memory checkpoint = _currentCheckpoint;
-
-        // Verify `balanceContainerProof` against `beaconBlockRoot`
-        BeaconChainProofs.verifyBalanceContainer({
-            proofVersion: _getProofVersion(checkpointTimestamp),
-            beaconBlockRoot: checkpoint.beaconBlockRoot,
-            proof: balanceContainerProof
-        });
-
-        // Process each checkpoint proof submitted
-        uint64 exitedBalancesGwei;
-        for (uint256 i = 0; i < proofs.length; i++) {
-            BeaconChainProofs.BalanceProof calldata proof = proofs[i];
-            ValidatorInfo memory validatorInfo = _validatorPubkeyHashToInfo[proof.pubkeyHash];
-
-            // Validator must be in the ACTIVE state to be provable during a checkpoint.
-            // Validators become ACTIVE when initially proven via verifyWithdrawalCredentials
-            // Validators become WITHDRAWN when a checkpoint proof shows they have 0 balance
-            if (validatorInfo.status != VALIDATOR_STATUS.ACTIVE) {
-                continue;
-            }
-
-            // Ensure we aren't proving a validator twice for the same checkpoint. This will fail if:
-            // - validator submitted twice during this checkpoint
-            // - validator withdrawal credentials verified after checkpoint starts, then submitted
-            //   as a checkpoint proof
-            if (validatorInfo.lastCheckpointedAt >= checkpointTimestamp) {
-                continue;
-            }
-
-            // Process a checkpoint proof for a validator and update its balance.
-            //
-            // If the proof shows the validator has a balance of 0, they are marked `WITHDRAWN`.
-            // The assumption is that if this is the case, any withdrawn ETH was already in
-            // the pod when `startCheckpoint` was originally called.
-            (uint64 prevBalanceGwei, int64 balanceDeltaGwei, uint64 exitedBalanceGwei) = _verifyCheckpointProof({
-                validatorInfo: validatorInfo,
-                checkpointTimestamp: checkpointTimestamp,
-                balanceContainerRoot: balanceContainerProof.balanceContainerRoot,
-                proof: proof
-            });
-
-            checkpoint.proofsRemaining--;
-            checkpoint.prevBeaconBalanceGwei += prevBalanceGwei;
-            checkpoint.balanceDeltasGwei += balanceDeltaGwei;
-            exitedBalancesGwei += exitedBalanceGwei;
-
-            // Record the updated validator in state
-            _validatorPubkeyHashToInfo[proof.pubkeyHash] = validatorInfo;
-            emit ValidatorCheckpointed(checkpointTimestamp, proof.pubkeyHash);
-        }
-
-        // Update the checkpoint and the total amount attributed to exited validators
-        checkpointBalanceExitedGwei[checkpointTimestamp] += exitedBalancesGwei;
-        _updateCheckpoint(checkpoint);
+        require(currentCheckpointTimestamp != 0, NoActiveCheckpoint());
+        _abandonCheckpoint();
     }
 
     /// @inheritdoc IEigenPod
@@ -428,8 +376,14 @@ contract EigenPod is Initializable, ReentrancyGuardUpgradeable, EigenPodPausingC
         require(!restakingDisabled, RestakingDisabled());
         uint64 amountGwei = uint64(amountWei / GWEI_TO_WEI);
         amountWei = amountGwei * GWEI_TO_WEI;
-        require(amountGwei <= restakedExecutionLayerGwei, InsufficientWithdrawableBalance());
-        restakedExecutionLayerGwei -= amountGwei;
+        // Withdrawals are paid from the pod's balance, whether or not a checkpoint has recorded it in
+        // `restakedExecutionLayerGwei`. A pod only holds its own owner's ETH, and beacon chain ETH slashing is paused,
+        // so the pod balance is the only limit. Shares can exceed the pod's ETH if its validators lost balance after
+        // the last proven checkpoint: the withdrawal then reverts until it is completed as shares and re-queued for a
+        // smaller amount, or the pod is topped up.
+        require(amountWei <= address(this).balance, InsufficientWithdrawableBalance());
+        uint64 restakedGwei = restakedExecutionLayerGwei;
+        restakedExecutionLayerGwei = amountGwei < restakedGwei ? restakedGwei - amountGwei : 0;
         emit RestakedBeaconChainETHWithdrawn(recipient, amountWei);
         // transfer ETH from pod to `recipient` directly
         Address.sendValue(payable(recipient), amountWei);
@@ -544,143 +498,41 @@ contract EigenPod is Initializable, ReentrancyGuardUpgradeable, EigenPodPausingC
         return restakedBalanceGwei * GWEI_TO_WEI;
     }
 
-    function _verifyCheckpointProof(
-        ValidatorInfo memory validatorInfo,
-        uint64 checkpointTimestamp,
-        bytes32 balanceContainerRoot,
-        BeaconChainProofs.BalanceProof calldata proof
-    ) internal returns (uint64 prevBalanceGwei, int64 balanceDeltaGwei, uint64 exitedBalanceGwei) {
-        // Verify validator balance against `balanceContainerRoot`
-        prevBalanceGwei = validatorInfo.restakedBalanceGwei;
-        uint64 newBalanceGwei = BeaconChainProofs.verifyValidatorBalance({
-            balanceContainerRoot: balanceContainerRoot,
-            validatorIndex: uint40(validatorInfo.validatorIndex),
-            proof: proof
-        });
-
-        // Calculate change in the validator's balance since the last proof
-        if (newBalanceGwei != prevBalanceGwei) {
-            balanceDeltaGwei = int64(newBalanceGwei) - int64(prevBalanceGwei);
-            emit ValidatorBalanceUpdated(proof.pubkeyHash, checkpointTimestamp, newBalanceGwei);
-        }
-
-        validatorInfo.restakedBalanceGwei = newBalanceGwei;
-        validatorInfo.lastCheckpointedAt = checkpointTimestamp;
-
-        // If the validator's new balance is 0, mark them withdrawn
-        if (newBalanceGwei == 0) {
-            activeValidatorCount--;
-            validatorInfo.status = VALIDATOR_STATUS.WITHDRAWN;
-            // If we reach this point, `balanceDeltaGwei` should always be negative,
-            // so this should be a safe conversion
-            exitedBalanceGwei = uint64(-balanceDeltaGwei);
-
-            emit ValidatorWithdrawn(checkpointTimestamp, proof.pubkeyHash);
-        }
-
-        return (prevBalanceGwei, balanceDeltaGwei, exitedBalanceGwei);
-    }
-
-    /// @dev Initiate a checkpoint proof by snapshotting both the pod's ETH balance and the
-    /// current block's parent block root. After providing a checkpoint proof for each of the
-    /// pod's ACTIVE validators, the pod's ETH balance is awarded shares and can be withdrawn.
-    /// @dev ACTIVE validators are validators with verified withdrawal credentials (See
-    /// `verifyWithdrawalCredentials` for details)
-    /// @dev If the pod does not have any ACTIVE validators, the checkpoint is automatically
-    /// finalized.
-    /// @dev Once started, a checkpoint MUST be completed! It is not possible to start a
-    /// checkpoint if the existing one is incomplete.
-    /// @param revertIfNoBalance If the available ETH balance for checkpointing is 0 and this is
-    /// true, this method will revert
+    /// @dev Records a checkpoint without beacon chain proofs. Beacon chain proofs stop working at Glamsterdam, so a
+    /// checkpoint finalizes as soon as it starts and credits no shares. It credits the pod's balance to
+    /// `restakedExecutionLayerGwei`, so `withdrawableRestakedExecutionLayerGwei` keeps reporting the checkpointed ETH
+    /// and `balance - withdrawableRestakedExecutionLayerGwei` keeps reporting ETH not yet checkpointed. Withdrawals
+    /// are paid from the pod balance (see `withdrawRestakedBeaconChainETH`), and ETH beyond the pod owner's shares is
+    /// swept with `disablePod`.
+    /// @dev Abandons any checkpoint left open from before checkpoints became proofless, since it can no longer be
+    /// completed.
+    /// @dev `lastCheckpointTimestamp` is not updated: it keeps the timestamp of the last checkpoint that was
+    /// completed with beacon chain proofs.
+    /// @param revertIfNoBalance If the pod's ETH balance not yet checkpointed is 0 and this is true, this method will
+    /// revert
     function _startCheckpoint(
         bool revertIfNoBalance
     ) internal {
         // Guards both `startCheckpoint` and `verifyStaleBalance`.
         require(!restakingDisabled, RestakingDisabled());
-        require(currentCheckpointTimestamp == 0, CheckpointAlreadyActive());
+        if (currentCheckpointTimestamp != 0) _abandonCheckpoint();
 
-        // Prevent a checkpoint being completable twice in the same block. This prevents an edge case
-        // where the second checkpoint would not be completable.
-        //
-        // This is because the validators checkpointed in the first checkpoint would have a `lastCheckpointedAt`
-        // value equal to the second checkpoint, causing their proofs to get skipped in `verifyCheckpointProofs`
-        require(lastCheckpointTimestamp != uint64(block.timestamp), CannotCheckpointTwiceInSingleBlock());
-
-        // Snapshot pod balance at the start of the checkpoint, subtracting pod balance that has
-        // previously been credited with shares. Once the checkpoint is finalized, `podBalanceGwei`
-        // will be added to the total validator balance delta and credited as shares.
-        //
-        // Note: On finalization, `podBalanceGwei` is added to `restakedExecutionLayerGwei`
-        // to denote that it has been credited with shares. Because this value is denominated in gwei,
-        // `podBalanceGwei` is also converted to a gwei amount here. This means that any sub-gwei amounts
-        // sent to the pod are not credited with shares and are therefore not withdrawable.
-        // This can be addressed by topping up a pod's balance to a value divisible by 1 gwei.
-        uint64 podBalanceGwei = uint64(address(this).balance / GWEI_TO_WEI) - restakedExecutionLayerGwei;
-
-        // If the caller doesn't want a "0 balance" checkpoint, revert
-        if (revertIfNoBalance && podBalanceGwei == 0) {
+        uint64 balanceGwei = uint64(address(this).balance / GWEI_TO_WEI);
+        if (revertIfNoBalance && balanceGwei <= restakedExecutionLayerGwei) {
             revert NoBalanceToCheckpoint();
         }
 
-        // Create checkpoint using the previous block's root for proofs, and the current
-        // `activeValidatorCount` as the number of checkpoint proofs needed to finalize
-        // the checkpoint.
-        Checkpoint memory checkpoint = Checkpoint({
-            beaconBlockRoot: getParentBlockRoot(uint64(block.timestamp)),
-            proofsRemaining: uint24(activeValidatorCount),
-            podBalanceGwei: podBalanceGwei,
-            balanceDeltasGwei: 0,
-            prevBeaconBalanceGwei: 0
-        });
-
-        // Place checkpoint in storage. If `proofsRemaining` is 0, the checkpoint
-        // is automatically finalized.
-        currentCheckpointTimestamp = uint64(block.timestamp);
-        _updateCheckpoint(checkpoint);
-
-        emit CheckpointCreated(uint64(block.timestamp), checkpoint.beaconBlockRoot, checkpoint.proofsRemaining);
+        restakedExecutionLayerGwei = balanceGwei;
+        emit CheckpointCreated(uint64(block.timestamp), bytes32(0), 0);
+        emit CheckpointFinalized(uint64(block.timestamp), 0);
     }
 
-    /// @dev Finish progress on a checkpoint and store it in state.
-    /// @dev If the checkpoint has no proofs remaining, it is finalized:
-    /// - a share delta is calculated and sent to the `EigenPodManager`
-    /// - the checkpointed `podBalanceGwei` is added to `restakedExecutionLayerGwei`
-    /// - `lastCheckpointTimestamp` is updated
-    /// - `currentCheckpointTimestamp` is set to zero
-    function _updateCheckpoint(
-        Checkpoint memory checkpoint
-    ) internal {
-        _currentCheckpoint = checkpoint;
-        if (checkpoint.proofsRemaining != 0) {
-            return;
-        }
-
-        // Calculate the previous total restaked balance and change in restaked balance
-        // Note: due to how these values are calculated, a negative `balanceDeltaGwei`
-        // should NEVER be greater in magnitude than `prevRestakedBalanceGwei`
-        uint64 prevRestakedBalanceGwei = restakedExecutionLayerGwei + checkpoint.prevBeaconBalanceGwei;
-        int64 balanceDeltaGwei = int64(checkpoint.podBalanceGwei) + checkpoint.balanceDeltasGwei;
-
-        // And native ETH when the checkpoint was started is now considered restaked.
-        // Add it to `restakedExecutionLayerGwei`, which allows it to be withdrawn via
-        // the `DelegationManager` withdrawal queue.
-        restakedExecutionLayerGwei += checkpoint.podBalanceGwei;
-
-        // Finalize the checkpoint by resetting `currentCheckpointTimestamp`.
-        lastCheckpointTimestamp = currentCheckpointTimestamp;
+    /// @dev Abandons the open checkpoint without applying it.
+    function _abandonCheckpoint() internal {
+        uint64 openCheckpointTimestamp = currentCheckpointTimestamp;
         delete currentCheckpointTimestamp;
-
-        // Convert shares and delta to wei
-        uint256 prevRestakedBalanceWei = prevRestakedBalanceGwei * GWEI_TO_WEI;
-        int256 balanceDeltaWei = balanceDeltaGwei * int256(GWEI_TO_WEI);
-
-        // Update pod owner's shares
-        emit CheckpointFinalized(lastCheckpointTimestamp, balanceDeltaWei);
-        eigenPodManager.recordBeaconChainETHBalanceUpdate({
-            podOwner: podOwner,
-            prevRestakedBalanceWei: prevRestakedBalanceWei,
-            balanceDeltaWei: balanceDeltaWei
-        });
+        delete _currentCheckpoint;
+        emit CheckpointAbandoned(openCheckpointTimestamp);
     }
 
     function _podWithdrawalCredentials() internal view returns (bytes memory) {
